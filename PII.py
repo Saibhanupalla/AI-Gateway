@@ -1,6 +1,7 @@
 import json
 import os
-from typing import Dict, Tuple
+import threading
+from typing import Dict, Optional, Tuple
 from presidio_analyzer import AnalyzerEngine
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig
@@ -51,6 +52,22 @@ class PIIMapper:
 # Global mapper instance
 _mapper = PIIMapper()
 
+# Presidio engines are expensive to build (AnalyzerEngine loads the spaCy model),
+# so they are created once on first use and shared across requests.
+_engines: Optional[Tuple[AnalyzerEngine, AnonymizerEngine]] = None
+_engines_lock = threading.Lock()
+
+
+def get_engines() -> Tuple[AnalyzerEngine, AnonymizerEngine]:
+    """Return the shared (analyzer, anonymizer) pair, building it on first call."""
+    global _engines
+    if _engines is None:
+        with _engines_lock:
+            if _engines is None:
+                _engines = (AnalyzerEngine(), AnonymizerEngine())
+    return _engines
+
+
 def anonymize_text(text: str, preserve_mapping: bool = True) -> Tuple[str, Dict[str, str]]:
     """
     Anonymize text containing PII and optionally maintain mapping of original to masked values.
@@ -62,8 +79,7 @@ def anonymize_text(text: str, preserve_mapping: bool = True) -> Tuple[str, Dict[
     Returns:
         Tuple of (anonymized text, dictionary of detected PII entities)
     """
-    analyzer = AnalyzerEngine()
-    anonymizer = AnonymizerEngine()
+    analyzer, anonymizer = get_engines()
 
     # Expanded entity list for better coverage
     entity_list = [

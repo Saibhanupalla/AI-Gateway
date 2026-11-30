@@ -8,6 +8,7 @@ import os
 import time
 import logging
 import json
+from contextlib import asynccontextmanager
 from datetime import timedelta, datetime, timezone
 from typing import Optional
 
@@ -48,10 +49,23 @@ logger = logging.getLogger("ai_gateway")
 
 # ─── App Init ────────────────────────────────────────────────────────────────
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Warm the Presidio engines (spaCy model load) so the first request doesn't pay for it."""
+    try:
+        from PII import get_engines
+        get_engines()
+        logger.info("PII engines loaded")
+    except Exception as e:
+        logger.error(f"PII engine warm-up failed; /prompt will return 503 until it loads ({type(e).__name__})")
+    yield
+
+
 app = FastAPI(
     title="AI Gateway",
     description="Enterprise LLM Gateway with multi-provider routing, PII masking, and governance",
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 # CORS — allow the React dashboard
@@ -392,14 +406,18 @@ async def create_prompt(
                   details=f"pre-request: {pre_violations}")
         raise HTTPException(status_code=422, detail={"guardrail_violations": pre_violations})
 
-    # 5. PII masking
-    masked_prompt = prompt_text
-    pii_mapping = {}
+    # 5. PII masking — fail closed: never forward, cache, or log an unmasked prompt
     try:
         from PII import anonymize_text
         masked_prompt, pii_mapping = anonymize_text(prompt_text)
     except Exception as e:
-        logger.warning(f"PII masking failed (proceeding with raw prompt): {e}")
+        logger.error(f"PII masking failed; request rejected ({type(e).__name__})")
+        log_audit(action="pii_masking_failed", username=current_user.username,
+                  details=f"error={type(e).__name__}")
+        raise HTTPException(
+            status_code=503,
+            detail="PII masking is unavailable; the prompt was not sent to any provider. Please retry later.",
+        )
 
     # 6. Cache check
     cache_hit = False

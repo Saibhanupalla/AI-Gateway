@@ -1,8 +1,12 @@
 """
 Tests for AI Gateway API endpoints.
 """
+from unittest.mock import MagicMock, patch
+
 import pytest
 from fastapi.testclient import TestClient
+
+import PII
 from main import app
 
 client = TestClient(app)
@@ -82,6 +86,46 @@ def test_create_prompt_with_auth():
     assert "cost_usd" in data
     assert "cache_hit" in data
     assert "latency_ms" in data
+
+
+# ─── PII Masking ─────────────────────────────────────────────────────────────
+
+def test_prompt_fails_closed_when_pii_masking_errors():
+    """If Presidio raises, the request is rejected and nothing reaches cache or provider."""
+    headers = auth_header("user", "user123")
+    with patch("PII.anonymize_text", side_effect=RuntimeError("presidio down")), \
+         patch("main.get_cached_response") as mock_cache, \
+         patch("main.route_request") as mock_route:
+        response = client.post(
+            "/prompt",
+            headers=headers,
+            json={"prompt": "My email is jane@example.com"}
+        )
+    assert response.status_code == 503
+    assert "PII masking" in response.json()["detail"]
+    mock_cache.assert_not_called()
+    mock_route.assert_not_called()
+
+
+def test_presidio_engines_built_once(monkeypatch):
+    """anonymize_text reuses one AnalyzerEngine/AnonymizerEngine across calls."""
+    analyzer_cls = MagicMock()
+    analyzer_cls.return_value.analyze.return_value = []
+    anonymizer_cls = MagicMock()
+    anonymizer_cls.return_value.anonymize.side_effect = (
+        lambda text, analyzer_results, operators: MagicMock(text=text, items=[])
+    )
+    monkeypatch.setattr(PII, "AnalyzerEngine", analyzer_cls)
+    monkeypatch.setattr(PII, "AnonymizerEngine", anonymizer_cls)
+    monkeypatch.setattr(PII, "_engines", None)
+
+    for text in ("first", "second", "third"):
+        masked, _ = PII.anonymize_text(text)
+        assert masked == text
+
+    assert analyzer_cls.call_count == 1
+    assert anonymizer_cls.call_count == 1
+    assert analyzer_cls.return_value.analyze.call_count == 3
 
 
 # ─── Admin Prompt ────────────────────────────────────────────────────────────
