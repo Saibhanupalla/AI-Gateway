@@ -32,6 +32,33 @@ def _get_window_start(window: str) -> datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _applies(rule: RateLimit, username: str, department: Optional[str]) -> bool:
+    if rule.scope == "user":
+        return rule.target == username
+    if rule.scope == "department":
+        return rule.target == department
+    return True  # global
+
+
+def _window_usage(session, rule: RateLimit, username: Optional[str] = None) -> tuple[int, int]:
+    """Tokens and requests counted against a rule in its current window.
+
+    User rules always count only their own user. For department and global
+    rules, which are shared pools, pass ``username`` to get one user's share,
+    or omit it for the whole pool.
+    """
+    query = select(RateLimitUsage).where(
+        RateLimitUsage.rate_limit_id == rule.id,
+        col(RateLimitUsage.timestamp) >= _get_window_start(rule.window).isoformat(),
+    )
+    if rule.scope == "user":
+        query = query.where(RateLimitUsage.username == rule.target)
+    elif username is not None:
+        query = query.where(RateLimitUsage.username == username)
+    usages = session.exec(query).all()
+    return sum(u.tokens_used for u in usages), len(usages)
+
+
 def check_rate_limit(
     username: str,
     department: Optional[str] = None,
@@ -42,30 +69,10 @@ def check_rate_limit(
     """
     session = get_session()
     try:
-        # Fetch all potentially matching rules
-        rules = session.exec(select(RateLimit)).all()
-        for rule in rules:
-            # Does this rule apply?
-            if rule.scope == "user" and rule.target != username:
+        for rule in session.exec(select(RateLimit)).all():
+            if not _applies(rule, username, department):
                 continue
-            if rule.scope == "department" and rule.target != department:
-                continue
-            # scope == "global" applies to everyone
-
-            window_start = _get_window_start(rule.window)
-
-            # Sum usage in current window
-            query = select(RateLimitUsage).where(
-                RateLimitUsage.rate_limit_id == rule.id,
-                col(RateLimitUsage.timestamp) >= window_start.isoformat(),
-            )
-            if rule.scope == "user":
-                query = query.where(RateLimitUsage.username == username)
-            # For department/global, sum all matching usage rows
-
-            usages = session.exec(query).all()
-            total_tokens = sum(u.tokens_used for u in usages)
-            total_requests = len(usages)
+            total_tokens, total_requests = _window_usage(session, rule)
 
             if rule.max_tokens and total_tokens >= rule.max_tokens:
                 raise RateLimitExceeded(
@@ -83,6 +90,35 @@ def check_rate_limit(
         session.close()
 
 
+def get_limit_status(username: str, department: Optional[str] = None) -> list[dict]:
+    """Current-window usage of every limit that applies to a user, counted
+    exactly as check_rate_limit counts it."""
+    session = get_session()
+    try:
+        status = []
+        for rule in session.exec(select(RateLimit)).all():
+            if not _applies(rule, username, department):
+                continue
+            used_tokens, used_requests = _window_usage(session, rule)
+            own_tokens, own_requests = _window_usage(session, rule, username)
+            status.append({
+                "id": rule.id,
+                "scope": rule.scope,
+                "target": rule.target,
+                "window": rule.window,
+                "max_tokens": rule.max_tokens,
+                "max_requests": rule.max_requests,
+                "used_tokens": used_tokens,
+                "used_requests": used_requests,
+                "own_tokens": own_tokens,
+                "own_requests": own_requests,
+                "resets_in_seconds": _seconds_until_window_end(rule.window),
+            })
+        return status
+    finally:
+        session.close()
+
+
 def record_usage(
     username: str,
     tokens_used: int,
@@ -91,11 +127,8 @@ def record_usage(
     """Record a request's token usage against all applicable rate limit rules."""
     session = get_session()
     try:
-        rules = session.exec(select(RateLimit)).all()
-        for rule in rules:
-            if rule.scope == "user" and rule.target != username:
-                continue
-            if rule.scope == "department" and rule.target != department:
+        for rule in session.exec(select(RateLimit)).all():
+            if not _applies(rule, username, department):
                 continue
 
             usage = RateLimitUsage(

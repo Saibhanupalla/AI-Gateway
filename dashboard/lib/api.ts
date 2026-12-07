@@ -44,6 +44,12 @@ export async function getMe() {
   return res.json();
 }
 
+export async function getMyUsage() {
+  const res = await request("/users/me/usage");
+  if (!res.ok) throw new Error("Failed to get usage");
+  return res.json();
+}
+
 export async function getAnalyticsSummary() {
   const res = await request("/analytics/summary");
   if (!res.ok) throw new Error("Failed to get analytics");

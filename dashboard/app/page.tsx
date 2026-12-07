@@ -19,6 +19,7 @@ import {
   createGuardrail,
   deleteGuardrail,
   getGatewayConfig,
+  getMyUsage,
   sendPrompt,
 } from "@/lib/api";
 import {
@@ -52,18 +53,50 @@ interface RequestLog {
   response_preview: string;
 }
 
+interface UsageTotals {
+  requests: number;
+  tokens: number;
+  cost_usd: number;
+}
+
+interface LimitStatus {
+  id: number;
+  scope: "user" | "department" | "global";
+  target: string | null;
+  window: "minute" | "hour" | "day";
+  max_tokens: number | null;
+  max_requests: number | null;
+  used_tokens: number;
+  used_requests: number;
+  own_tokens: number;
+  own_requests: number;
+  resets_in_seconds: number;
+  percent: number | null;
+}
+
+interface MyUsage {
+  percent: number | null;
+  binding_limit_id: number | null;
+  limits: LimitStatus[];
+  today: UsageTotals;
+  all_time: UsageTotals;
+}
+
 /* ─── Constants ──────────────────────────────────────────────────────────── */
 const CHART_COLORS = ["#4f8cff", "#a855f7", "#34d399", "#fbbf24", "#fb7185", "#22d3ee"];
 
+// Admin-only pages call endpoints guarded by check_admin_role on the backend.
 const PAGES = [
-  { id: "dashboard", label: "Dashboard", icon: "📊", section: "Analytics" },
-  { id: "requests", label: "Request Explorer", icon: "🔍", section: "Analytics" },
-  { id: "users", label: "User Management", icon: "👥", section: "Admin" },
-  { id: "policies", label: "Policy Manager", icon: "🛡️", section: "Admin" },
-  { id: "rate-limits", label: "Rate Limits", icon: "⏱️", section: "Admin" },
-  { id: "guardrails", label: "Guardrails", icon: "🚧", section: "Admin" },
-  { id: "playground", label: "Playground", icon: "🧪", section: "Tools" },
+  { id: "dashboard", label: "Dashboard", icon: "📊", section: "Analytics", adminOnly: true },
+  { id: "requests", label: "Request Explorer", icon: "🔍", section: "Analytics", adminOnly: true },
+  { id: "users", label: "User Management", icon: "👥", section: "Admin", adminOnly: true },
+  { id: "policies", label: "Policy Manager", icon: "🛡️", section: "Admin", adminOnly: true },
+  { id: "rate-limits", label: "Rate Limits", icon: "⏱️", section: "Admin", adminOnly: true },
+  { id: "guardrails", label: "Guardrails", icon: "🚧", section: "Admin", adminOnly: true },
+  { id: "playground", label: "Playground", icon: "🧪", section: "Tools", adminOnly: false },
 ];
+
+const USAGE_REFRESH_EVENT = "gateway:usage-changed";
 
 /* ═══════════════════════════════════════════════════════════════════════════
    LOGIN SCREEN
@@ -612,6 +645,7 @@ function PlaygroundPage() {
       setResult({ error: String(e) });
     } finally {
       setLoading(false);
+      window.dispatchEvent(new Event(USAGE_REFRESH_EVENT));
     }
   };
 
@@ -705,6 +739,133 @@ function LoadingState() {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   ADMIN-ONLY NOTICE
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+function AdminOnly({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="card" style={{ maxWidth: 480, margin: "80px auto", textAlign: "center", padding: 32 }}>
+      <div style={{ fontSize: 28, marginBottom: 12 }}>🔒</div>
+      <h1 className="page-title" style={{ fontSize: 20 }}>Admin only</h1>
+      <p className="page-subtitle" style={{ marginBottom: 20 }}>
+        This page shows gateway-wide data. Ask an admin if you need access.
+      </p>
+      <button className="btn btn-primary" onClick={onBack}>Go to Playground</button>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   USAGE METER (sidebar)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const WINDOW_LABEL = { minute: "per minute", hour: "per hour", day: "per day" } as const;
+
+function limitTitle(lim: LimitStatus) {
+  if (lim.scope === "user") return `Your allowance ${WINDOW_LABEL[lim.window]}`;
+  if (lim.scope === "department") return `${lim.target} team ${WINDOW_LABEL[lim.window]} · shared`;
+  return `Everyone ${WINDOW_LABEL[lim.window]} · shared`;
+}
+
+function formatDuration(seconds: number) {
+  if (seconds < 60) return `${seconds}s`;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return h ? `${h}h ${m}m` : `${m}m`;
+}
+
+function meterColor(percent: number) {
+  if (percent >= 90) return "var(--accent-rose)";
+  if (percent >= 70) return "var(--accent-amber)";
+  return "var(--accent-emerald)";
+}
+
+const fmt = (n: number) => n.toLocaleString();
+
+function UsageMeter() {
+  const [usage, setUsage] = useState<MyUsage | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const load = () =>
+      getMyUsage()
+        .then((u: MyUsage) => { setUsage(u); setFailed(false); })
+        .catch(() => setFailed(true));
+    load();
+    const timer = window.setInterval(load, 30_000);
+    window.addEventListener(USAGE_REFRESH_EVENT, load);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener(USAGE_REFRESH_EVENT, load);
+    };
+  }, []);
+
+  if (failed && !usage) {
+    return <div className="usage-meter-empty">Usage unavailable</div>;
+  }
+  if (!usage) return <div className="skeleton" style={{ height: 34, borderRadius: 8, marginBottom: 12 }} />;
+
+  const percent = usage.percent;
+  const shown = percent === null ? 0 : Math.min(percent, 100);
+  const color = percent === null ? "var(--text-muted)" : meterColor(percent);
+
+  return (
+    <div className="usage-meter" tabIndex={0} aria-describedby="usage-details">
+      <div className="usage-meter-row">
+        <span>Usage</span>
+        <span style={{ color, fontWeight: 600 }}>{percent === null ? "No limit" : `${Math.round(percent)}%`}</span>
+      </div>
+      <div
+        className="usage-meter-track"
+        role="progressbar"
+        aria-label="Allowance used"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent === null ? undefined : Math.round(shown)}
+        aria-valuetext={percent === null ? "No limit set" : `${Math.round(percent)}% used`}
+      >
+        <div className="usage-meter-fill" style={{ width: `${shown}%`, background: color }} />
+      </div>
+
+      <div id="usage-details" role="tooltip" className="usage-card">
+        {usage.limits.length === 0 ? (
+          <p className="usage-card-note">No limits apply to you. Usage below is tracked but not capped.</p>
+        ) : (
+          usage.limits.map((lim) => (
+            <div key={lim.id} className="usage-limit">
+              <div className="usage-limit-title">
+                {limitTitle(lim)}
+                {lim.id === usage.binding_limit_id && usage.limits.length > 1 && (
+                  <span className="badge amber" style={{ marginLeft: 6 }}>closest</span>
+                )}
+              </div>
+              {lim.max_tokens !== null && (
+                <div className="usage-line"><span>Tokens</span><span>{fmt(lim.used_tokens)} / {fmt(lim.max_tokens)}</span></div>
+              )}
+              {lim.max_requests !== null && (
+                <div className="usage-line"><span>Requests</span><span>{fmt(lim.used_requests)} / {fmt(lim.max_requests)}</span></div>
+              )}
+              {lim.scope !== "user" && (
+                <div className="usage-line muted"><span>Your share</span><span>{fmt(lim.own_tokens)} tokens · {fmt(lim.own_requests)} req</span></div>
+              )}
+              <div className="usage-line muted"><span>Resets in</span><span>{formatDuration(lim.resets_in_seconds)}</span></div>
+            </div>
+          ))
+        )}
+        <div className="usage-totals">
+          {([["Today (UTC)", usage.today], ["All time", usage.all_time]] as const).map(([label, t]) => (
+            <div key={label} className="usage-line">
+              <span>{label}</span>
+              <span>{fmt(t.requests)} req · {fmt(t.tokens)} tok · ${t.cost_usd.toFixed(4)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
    MAIN APP
    ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -712,6 +873,7 @@ export default function Home() {
   const [loggedIn, setLoggedIn] = useState(false);
   const [activePage, setActivePage] = useState("dashboard");
   const [username, setUsername] = useState("");
+  const [role, setRole] = useState<string | null>(null);
 
   useEffect(() => {
     const token = localStorage.getItem("token");
@@ -721,6 +883,16 @@ export default function Home() {
       setUsername(user);
     }
   }, []);
+
+  useEffect(() => {
+    if (!loggedIn) return;
+    getMe()
+      .then((me: { role: string }) => {
+        setRole(me.role);
+        if (me.role !== "admin") setActivePage("playground");
+      })
+      .catch(console.error);
+  }, [loggedIn]);
 
   if (!loggedIn) {
     return (
@@ -737,9 +909,18 @@ export default function Home() {
     localStorage.removeItem("token");
     localStorage.removeItem("username");
     setLoggedIn(false);
+    setRole(null);
+    setActivePage("dashboard");
   };
 
+  const isAdmin = role === "admin";
+  const visiblePages = PAGES.filter((page) => isAdmin || !page.adminOnly);
+
   const renderPage = () => {
+    if (role === null) return <LoadingState />;
+    if (!isAdmin && PAGES.find((p) => p.id === activePage)?.adminOnly) {
+      return <AdminOnly onBack={() => setActivePage("playground")} />;
+    }
     switch (activePage) {
       case "dashboard": return <DashboardPage />;
       case "requests": return <RequestExplorerPage />;
@@ -753,7 +934,7 @@ export default function Home() {
   };
 
   // Group pages by section
-  const sections = PAGES.reduce((acc, page) => {
+  const sections = visiblePages.reduce((acc, page) => {
     if (!acc[page.section]) acc[page.section] = [];
     acc[page.section].push(page);
     return acc;
@@ -792,10 +973,13 @@ export default function Home() {
         </nav>
 
         <div className="sidebar-footer">
+          {role !== null && <UsageMeter />}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div>
               <div style={{ fontSize: 13, fontWeight: 600 }}>{username}</div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Admin</div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {role === null ? "…" : isAdmin ? "Admin" : "User"}
+              </div>
             </div>
             <button className="btn btn-secondary btn-sm" onClick={handleLogout}>Logout</button>
           </div>

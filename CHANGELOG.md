@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-07
+
+### Fixed
+- **Regular users saw six errors after signing in.** The dashboard always opened on the admin
+  Dashboard page and loaded admin-only endpoints, which correctly return 403 for the `user` role.
+  The dashboard is now role-aware: it reads the role from `/users/me/`, non-admins see only the
+  Playground, and opening an admin page directly shows a "requires admin" card instead of firing
+  requests. The sidebar shows the real role instead of a hardcoded "Admin".
+
+### Added
+- **`GET /users/me/usage`** — available to any signed-in user. Returns every rate limit that applies
+  to them (user, department and global scope) with current usage in the active window, their own
+  share of shared pools, time until reset, the fullest limit as a percentage, and request/token/cost
+  totals for today (UTC) and all time.
+- **Usage meter in the sidebar.** A progress bar with the percentage of the user's tightest limit
+  (green under 70%, amber under 90%, red above). Hovering or focusing it shows tokens and requests
+  used against each cap, the reset time, and today/all-time totals — no tab switch needed. It
+  refreshes every 30 s and right after each Playground prompt.
+
+### Changed
+- `rate_limiter.py`: window and scope logic factored into `_applies()` and `_window_usage()` so
+  enforcement and the new usage endpoint compute usage identically (behaviour unchanged).
+
 ## 2026-11-30
 
 ### Fixed

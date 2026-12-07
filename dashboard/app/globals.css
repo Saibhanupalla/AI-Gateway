@@ -191,6 +191,125 @@ html, body {
   border-top: 1px solid var(--border-subtle);
 }
 
+/* ─── Usage meter ────────────────────────────────────────────────────────── */
+
+.usage-meter {
+  position: relative;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: default;
+  outline: none;
+  transition: background 0.15s ease;
+}
+
+.usage-meter:hover,
+.usage-meter:focus-visible {
+  background: var(--bg-card);
+}
+
+.usage-meter:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-blue-dim);
+}
+
+.usage-meter-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-meter-track {
+  height: 6px;
+  border-radius: 100px;
+  background: var(--border-default);
+  overflow: hidden;
+}
+
+.usage-meter-fill {
+  height: 100%;
+  border-radius: 100px;
+  transition: width 0.4s ease, background 0.4s ease;
+}
+
+.usage-meter-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 14px;
+}
+
+.usage-card {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  padding: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  font-size: 11px;
+  color: var(--text-secondary);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(4px);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s;
+  z-index: 10;
+}
+
+.usage-meter:hover .usage-card,
+.usage-meter:focus-within .usage-card {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.usage-limit + .usage-limit,
+.usage-totals {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.usage-limit-title {
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.usage-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-line > span:last-child {
+  color: var(--text-primary);
+  text-align: right;
+}
+
+.usage-line.muted > span:last-child {
+  color: var(--text-secondary);
+}
+
+.usage-card-note {
+  margin: 0;
+  line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .usage-card,
+  .usage-meter-fill {
+    transition: none;
+  }
+}
+
 .main-content {
   flex: 1;
   margin-left: 260px;

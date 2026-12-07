@@ -35,7 +35,7 @@ from cost import estimate_cost
 from config import load_config
 from router import route_request
 from providers import LLMMessage
-from rate_limiter import check_rate_limit, record_usage, RateLimitExceeded
+from rate_limiter import check_rate_limit, get_limit_status, record_usage, RateLimitExceeded
 from cache import get_cached_response, store_cached_response
 from guardrails import run_pre_request_guardrails, run_post_response_guardrails
 
@@ -329,6 +329,52 @@ def readiness():
 @app.get("/users/me/", response_model=User)
 async def read_users_me(current_user: User = Depends(get_current_user)):
     return current_user
+
+
+@app.get("/users/me/usage")
+async def read_my_usage(current_user: User = Depends(get_current_user)):
+    """The caller's own allowance and usage, for the dashboard usage meter.
+
+    `percent` is the fullest limit that applies, measured the same way the
+    rate limiter enforces it; it is null when no limit applies.
+    """
+    department = getattr(current_user, "department", None)
+    limits = get_limit_status(current_user.username, department)
+    for lim in limits:
+        shares = []
+        if lim["max_tokens"]:
+            shares.append(lim["used_tokens"] / lim["max_tokens"])
+        if lim["max_requests"]:
+            shares.append(lim["used_requests"] / lim["max_requests"])
+        lim["percent"] = round(max(shares) * 100, 1) if shares else None
+    scored = [lim for lim in limits if lim["percent"] is not None]
+    binding = max(scored, key=lambda lim: lim["percent"]) if scored else None
+
+    session = get_session()
+    try:
+        db_user = session.exec(select(DBUser).where(DBUser.username == current_user.username)).first()
+        prompts = (
+            session.exec(select(Prompt).where(Prompt.user_id == db_user.id)).all() if db_user else []
+        )
+    finally:
+        session.close()
+
+    day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+    def totals(rows):
+        return {
+            "requests": len(rows),
+            "tokens": sum(p.tokens_used or 0 for p in rows),
+            "cost_usd": round(sum(p.cost_usd or 0.0 for p in rows), 6),
+        }
+
+    return {
+        "percent": binding["percent"] if binding else None,
+        "binding_limit_id": binding["id"] if binding else None,
+        "limits": limits,
+        "today": totals([p for p in prompts if (p.created_at or "") >= day_start]),
+        "all_time": totals(prompts),
+    }
 
 
 @app.get("/gateway/config")

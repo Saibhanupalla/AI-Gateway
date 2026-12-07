@@ -41,6 +41,75 @@ def test_read_users_me():
     assert response.json()["username"] == "user"
 
 
+# ─── Own usage ───────────────────────────────────────────────────────────────
+
+def _create_limit(**rule) -> int:
+    response = client.post("/admin/rate-limits", headers=auth_header(), json=rule)
+    assert response.status_code == 200
+    return response.json()["id"]
+
+
+def _drop_limit(limit_id: int) -> None:
+    from sqlmodel import select
+    from database import RateLimitUsage, get_session
+
+    session = get_session()
+    for row in session.exec(select(RateLimitUsage).where(RateLimitUsage.rate_limit_id == limit_id)).all():
+        session.delete(row)
+    session.commit()
+    session.close()
+    client.delete(f"/admin/rate-limits/{limit_id}", headers=auth_header())
+
+
+def _my_limit(limit_id: int) -> dict:
+    response = client.get("/users/me/usage", headers=auth_header("user", "user123"))
+    assert response.status_code == 200
+    return next(lim for lim in response.json()["limits"] if lim["id"] == limit_id)
+
+
+def test_my_usage_open_to_regular_users():
+    response = client.get("/users/me/usage", headers=auth_header("user", "user123"))
+    assert response.status_code == 200
+    data = response.json()
+    assert {"percent", "limits", "today", "all_time"} <= data.keys()
+    assert {"requests", "tokens", "cost_usd"} <= data["today"].keys()
+
+
+def test_my_usage_requires_auth():
+    assert client.get("/users/me/usage").status_code == 401
+
+
+def test_my_usage_matches_enforced_user_limit():
+    from rate_limiter import record_usage
+
+    limit_id = _create_limit(scope="user", target="user", window="day", max_tokens=1000, max_requests=4)
+    try:
+        record_usage("user", 300)
+        record_usage("user", 300)
+        record_usage("admin", 500)  # another user's traffic must not count
+        lim = _my_limit(limit_id)
+        assert (lim["used_tokens"], lim["used_requests"]) == (600, 2)
+        assert lim["percent"] == 60.0  # tokens 60% is fuller than requests 50%
+        overall = client.get("/users/me/usage", headers=auth_header("user", "user123")).json()
+        assert overall["percent"] >= 60.0
+    finally:
+        _drop_limit(limit_id)
+
+
+def test_my_usage_shows_shared_pool_and_own_share():
+    from rate_limiter import record_usage
+
+    limit_id = _create_limit(scope="global", window="day", max_tokens=1000)
+    try:
+        record_usage("admin", 200)
+        record_usage("user", 100)
+        lim = _my_limit(limit_id)
+        assert (lim["used_tokens"], lim["own_tokens"]) == (300, 100)
+        assert lim["percent"] == 30.0
+    finally:
+        _drop_limit(limit_id)
+
+
 # ─── Health ──────────────────────────────────────────────────────────────────
 
 def test_health():
