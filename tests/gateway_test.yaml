@@ -1,0 +1,41 @@
+# Test-only gateway config: fake providers, no real network calls.
+providers:
+  fake:
+    type: fake
+    requires_key: false
+    models: [fake-model, fake-unpriced, fake-solo]
+  fake2:
+    type: fake2
+    requires_key: false
+    models: [fake-alt]
+  keyed:
+    type: openai
+    api_key_env: TEST_UNSET_PROVIDER_KEY
+    models: [needs-key]
+  demo:
+    type: demo
+    requires_key: false
+    models: [demo/echo]
+
+routing:
+  default_model: fake-model
+  retry:
+    max_attempts: 2
+    backoff_base_seconds: 0
+  fallbacks:
+    fake-model: [fake-alt]
+
+cache:
+  enabled: true
+  ttl_seconds: 3600
+
+pii:
+  entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IP_ADDRESS, US_SSN]
+  score_threshold: 0.35
+  restore_pii: true
+
+pricing:
+  fake-model: {input_per_1m: 1.0, output_per_1m: 2.0}
+  fake-alt: {input_per_1m: 3.0, output_per_1m: 4.0}
+  fake-solo: {input_per_1m: 1.0, output_per_1m: 1.0}
+  demo/echo: {input_per_1m: 0, output_per_1m: 0}

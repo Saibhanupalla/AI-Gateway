@@ -9,3 +9,4 @@ __pycache__/
 pii_mapping.json
 dashboard/node_modules/
 dashboard/.next/
+.venv/

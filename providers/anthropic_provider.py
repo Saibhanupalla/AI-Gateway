@@ -1,57 +1,45 @@
 """Anthropic (Claude) provider adapter."""
-from typing import List
-from providers import LLMProvider, LLMMessage, LLMResponse, register_provider
+from typing import AsyncIterator, List
+
+from anthropic import AsyncAnthropic
+
+from providers import CallOptions, LLMMessage, LLMProvider, LLMResponse, StreamChunk, register_provider
 
 
 class AnthropicProvider(LLMProvider):
-    name = "anthropic"
+    type = "anthropic"
 
-    SUPPORTED_MODELS = [
-        "claude-sonnet-4",
-        "claude-haiku-4",
-        "claude-opus-4",
-    ]
-
-    def complete(
-        self,
-        model: str,
-        messages: List[LLMMessage],
-        api_key: str,
-        **kwargs,
-    ) -> LLMResponse:
-        import anthropic
-
-        client = anthropic.Anthropic(api_key=api_key)
-
-        # Anthropic separates system messages from the messages list
-        system_msg = None
-        user_messages = []
-        for m in messages:
-            if m.role == "system":
-                system_msg = m.content
-            else:
-                user_messages.append({"role": m.role, "content": m.content})
-
-        create_kwargs = {
+    @staticmethod
+    def _params(model: str, messages: List[LLMMessage], opts: CallOptions) -> dict:
+        # Anthropic takes system instructions separately from the conversation.
+        system = "\n\n".join(m.content for m in messages if m.role == "system")
+        params: dict = {
             "model": model,
-            "max_tokens": kwargs.get("max_tokens", 4096),
-            "messages": user_messages,
+            "max_tokens": opts.max_tokens or 1024,
+            "messages": [{"role": m.role, "content": m.content} for m in messages if m.role != "system"],
         }
-        if system_msg:
-            create_kwargs["system"] = system_msg
+        if system:
+            params["system"] = system
+        if opts.temperature is not None:
+            params["temperature"] = opts.temperature
+        return params
 
-        response = client.messages.create(**create_kwargs)
-        content = response.content[0].text if response.content else ""
-
+    async def complete(self, model: str, messages: List[LLMMessage], opts: CallOptions) -> LLMResponse:
+        async with AsyncAnthropic(api_key=opts.api_key, timeout=opts.timeout, max_retries=0) as client:
+            response = await client.messages.create(**self._params(model, messages, opts))
+        text = "".join(block.text for block in response.content if getattr(block, "type", "") == "text")
         return LLMResponse(
-            content=content,
-            model=model,
-            provider=self.name,
-            raw=response.model_dump() if hasattr(response, "model_dump") else None,
+            content=text, model=model, provider=self.type,
+            input_tokens=response.usage.input_tokens, output_tokens=response.usage.output_tokens,
         )
 
-    def list_models(self) -> List[str]:
-        return self.SUPPORTED_MODELS
+    async def stream(self, model: str, messages: List[LLMMessage], opts: CallOptions) -> AsyncIterator[StreamChunk]:
+        async with AsyncAnthropic(api_key=opts.api_key, timeout=opts.timeout, max_retries=0) as client:
+            async with client.messages.stream(**self._params(model, messages, opts)) as s:
+                async for text in s.text_stream:
+                    yield StreamChunk(delta=text)
+                final = await s.get_final_message()
+        yield StreamChunk(input_tokens=final.usage.input_tokens, output_tokens=final.usage.output_tokens)
 
 
 register_provider(AnthropicProvider())

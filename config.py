@@ -1,12 +1,16 @@
 """
-Gateway configuration loader.
+Gateway configuration.
 
-Reads gateway_config.yaml for provider settings, routing rules, and feature flags.
+Two sources:
+- Environment (`Settings`): secrets and deployment switches (JWT secret, CORS, demo mode, DB URL).
+- `gateway_config.yaml` (`GatewayConfig`): providers, models, fallbacks, prices, cache and PII options.
 """
 import os
-import yaml
-from typing import Dict, List, Optional
+import secrets
 from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import yaml
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -14,35 +18,115 @@ load_dotenv()
 CONFIG_PATH = os.getenv("GATEWAY_CONFIG_PATH", "gateway_config.yaml")
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+# ─── Environment settings ────────────────────────────────────────────────────
+
+@dataclass
+class Settings:
+    demo_mode: bool
+    jwt_secret_key: str
+    access_token_expire_minutes: int
+    cors_origins: List[str]
+    database_url: str
+
+
+def _load_settings() -> Settings:
+    demo_mode = _env_bool("DEMO_MODE")
+    secret = os.getenv("JWT_SECRET_KEY", "").strip()
+    if not secret:
+        if not demo_mode:
+            raise RuntimeError(
+                "JWT_SECRET_KEY is not set. Generate one with\n"
+                "    python -c \"import secrets; print(secrets.token_urlsafe(48))\"\n"
+                "and put it in .env (or set DEMO_MODE=true for a throwaway demo)."
+            )
+        secret = secrets.token_urlsafe(48)
+    origins = [
+        o.strip().rstrip("/")
+        for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+        if o.strip()
+    ]
+    return Settings(
+        demo_mode=demo_mode,
+        jwt_secret_key=secret,
+        access_token_expire_minutes=int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480")),
+        cors_origins=origins,
+        database_url=os.getenv("DATABASE_URL", "sqlite:///ai_gateway.db"),
+    )
+
+
+settings = _load_settings()
+
+
+# ─── gateway_config.yaml ─────────────────────────────────────────────────────
+
 @dataclass
 class ProviderConfig:
     name: str
-    api_key_env: str
+    type: str = ""
+    api_key_env: str = ""
+    base_url: Optional[str] = None
+    base_url_env: Optional[str] = None
+    requires_key: bool = True
     models: List[str] = field(default_factory=list)
     enabled: bool = True
 
+    def __post_init__(self):
+        if not self.type:
+            self.type = self.name
+
     @property
     def api_key(self) -> Optional[str]:
-        return os.getenv(self.api_key_env)
+        return os.getenv(self.api_key_env) if self.api_key_env else None
+
+    @property
+    def resolved_base_url(self) -> Optional[str]:
+        if self.base_url_env and os.getenv(self.base_url_env):
+            return os.getenv(self.base_url_env)
+        return self.base_url
 
 
 @dataclass
 class RetryConfig:
-    max_attempts: int = 3
-    backoff_base_seconds: float = 1.0
+    max_attempts: int = 2
+    backoff_base_seconds: float = 0.5
 
 
 @dataclass
 class RoutingConfig:
     default_model: str = "gpt-4o-mini"
-    fallback_chain: List[str] = field(default_factory=lambda: ["openai"])
+    # model -> ordered equivalent models on other providers
+    fallbacks: Dict[str, List[str]] = field(default_factory=dict)
     retry: RetryConfig = field(default_factory=RetryConfig)
+    timeout_seconds: float = 60.0
 
 
 @dataclass
 class CacheConfig:
     enabled: bool = True
-    ttl_seconds: int = 3600  # 1 hour default
+    ttl_seconds: int = 3600
+
+
+@dataclass
+class PIIConfig:
+    entities: List[str] = field(default_factory=lambda: [
+        "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD",
+        "IP_ADDRESS", "US_SSN", "IBAN_CODE", "LOCATION",
+    ])
+    score_threshold: float = 0.35
+    restore_pii: bool = True
+
+
+@dataclass
+class Price:
+    input_per_1m: float
+    output_per_1m: float
 
 
 @dataclass
@@ -50,68 +134,79 @@ class GatewayConfig:
     providers: Dict[str, ProviderConfig] = field(default_factory=dict)
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
+    pii: PIIConfig = field(default_factory=PIIConfig)
+    pricing: Dict[str, Price] = field(default_factory=dict)
+
+    def provider_for_model(self, model: str) -> Optional[ProviderConfig]:
+        for pconf in self.providers.values():
+            if pconf.enabled and model in pconf.models:
+                return pconf
+        return None
+
+    def all_models(self) -> List[tuple[str, ProviderConfig]]:
+        seen: set[str] = set()
+        out = []
+        for pconf in self.providers.values():
+            if not pconf.enabled:
+                continue
+            for m in pconf.models:
+                if m not in seen:
+                    seen.add(m)
+                    out.append((m, pconf))
+        return out
 
 
-def load_config(path: str = CONFIG_PATH) -> GatewayConfig:
-    """Load gateway configuration from YAML file. Falls back to defaults if file missing."""
+def load_config(path: Optional[str] = None) -> GatewayConfig:
+    """Load gateway configuration from YAML. Falls back to defaults if the file is missing."""
+    path = path or os.getenv("GATEWAY_CONFIG_PATH", CONFIG_PATH)
     if not os.path.exists(path):
-        return _default_config()
+        return GatewayConfig()
 
     with open(path, "r") as f:
         raw = yaml.safe_load(f) or {}
 
     providers = {}
-    for name, pdata in raw.get("providers", {}).items():
+    for name, pdata in (raw.get("providers") or {}).items():
+        pdata = pdata or {}
         providers[name] = ProviderConfig(
             name=name,
+            type=pdata.get("type", name),
             api_key_env=pdata.get("api_key_env", ""),
-            models=pdata.get("models", []),
+            base_url=pdata.get("base_url"),
+            base_url_env=pdata.get("base_url_env"),
+            requires_key=pdata.get("requires_key", True),
+            models=list(pdata.get("models") or []),
             enabled=pdata.get("enabled", True),
         )
 
-    retry_raw = raw.get("routing", {}).get("retry", {})
-    retry = RetryConfig(
-        max_attempts=retry_raw.get("max_attempts", 3),
-        backoff_base_seconds=retry_raw.get("backoff_base_seconds", 1.0),
-    )
-
+    routing_raw = raw.get("routing") or {}
+    retry_raw = routing_raw.get("retry") or {}
     routing = RoutingConfig(
-        default_model=raw.get("routing", {}).get("default_model", "gpt-4o-mini"),
-        fallback_chain=raw.get("routing", {}).get("fallback_chain", ["openai"]),
-        retry=retry,
+        default_model=routing_raw.get("default_model", "gpt-4o-mini"),
+        fallbacks={k: list(v or []) for k, v in (routing_raw.get("fallbacks") or {}).items()},
+        retry=RetryConfig(
+            max_attempts=retry_raw.get("max_attempts", 2),
+            backoff_base_seconds=retry_raw.get("backoff_base_seconds", 0.5),
+        ),
+        timeout_seconds=routing_raw.get("timeout_seconds", 60.0),
     )
 
-    cache_raw = raw.get("cache", {})
+    cache_raw = raw.get("cache") or {}
     cache = CacheConfig(
         enabled=cache_raw.get("enabled", True),
         ttl_seconds=cache_raw.get("ttl_seconds", 3600),
     )
 
-    return GatewayConfig(providers=providers, routing=routing, cache=cache)
+    pii_raw = raw.get("pii") or {}
+    pii = PIIConfig()
+    if "entities" in pii_raw:
+        pii.entities = list(pii_raw["entities"])
+    pii.score_threshold = pii_raw.get("score_threshold", pii.score_threshold)
+    pii.restore_pii = pii_raw.get("restore_pii", pii.restore_pii)
 
+    pricing = {
+        model: Price(float(p.get("input_per_1m", 0)), float(p.get("output_per_1m", 0)))
+        for model, p in (raw.get("pricing") or {}).items()
+    }
 
-def _default_config() -> GatewayConfig:
-    """Sensible defaults when no config file exists."""
-    return GatewayConfig(
-        providers={
-            "openai": ProviderConfig(
-                name="openai",
-                api_key_env="OPENAI_API_KEY",
-                models=["gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo", "gpt-4", "gpt-4-turbo"],
-            ),
-            "anthropic": ProviderConfig(
-                name="anthropic",
-                api_key_env="ANTHROPIC_API_KEY",
-                models=["claude-sonnet-4", "claude-haiku-4"],
-            ),
-            "google": ProviderConfig(
-                name="google",
-                api_key_env="GOOGLE_API_KEY",
-                models=["gemini-2.0-flash", "gemini-2.5-pro"],
-            ),
-        },
-        routing=RoutingConfig(
-            default_model="gpt-4o-mini",
-            fallback_chain=["openai", "anthropic", "google"],
-        ),
-    )
+    return GatewayConfig(providers=providers, routing=routing, cache=cache, pii=pii, pricing=pricing)

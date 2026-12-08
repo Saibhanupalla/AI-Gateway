@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import {
   login as apiLogin,
   getMe,
+  getSetupStatus,
+  createFirstAdmin,
   getAnalyticsSummary,
   getAnalyticsRequests,
   getAnalyticsUsers,
@@ -107,16 +109,22 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+
+  useEffect(() => {
+    getSetupStatus().then((s) => setNeedsSetup(s.needs_setup)).catch(() => setNeedsSetup(false));
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     setLoading(true);
     try {
-      await apiLogin(username, password);
+      if (needsSetup) await createFirstAdmin(username, password);
+      else await apiLogin(username, password);
       onLogin();
-    } catch {
-      setError("Invalid credentials. Try admin/admin123");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed");
     } finally {
       setLoading(false);
     }
@@ -129,24 +137,21 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
           <div className="sidebar-logo-icon" style={{ width: 48, height: 48, fontSize: 22, margin: "0 auto 12px", borderRadius: 12 }}>⚡</div>
         </div>
         <h1 className="login-title">AI Gateway</h1>
-        <p className="login-subtitle">Enterprise LLM Control Plane</p>
+        <p className="login-subtitle">{needsSetup ? "Create your admin account" : "Sign in"}</p>
         {error && <div className="login-error">{error}</div>}
         <form onSubmit={handleSubmit}>
           <div className="input-group">
-            <label className="input-label">Username</label>
-            <input className="input" type="text" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="admin" autoFocus />
+            <label className="input-label" htmlFor="login-username">Username</label>
+            <input id="login-username" className="input" type="text" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoFocus />
           </div>
           <div className="input-group">
-            <label className="input-label">Password</label>
-            <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••" />
+            <label className="input-label" htmlFor="login-password">Password{needsSetup ? " (8+ characters)" : ""}</label>
+            <input id="login-password" className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={needsSetup ? "new-password" : "current-password"} />
           </div>
           <button className="btn btn-primary" type="submit" style={{ width: "100%", justifyContent: "center", marginTop: 8 }} disabled={loading}>
-            {loading ? "Signing in..." : "Sign In"}
+            {loading ? "Working..." : needsSetup ? "Create admin" : "Sign In"}
           </button>
         </form>
-        <p style={{ fontSize: 12, color: "var(--text-muted)", textAlign: "center", marginTop: 16 }}>
-          Default: admin / admin123
-        </p>
       </div>
     </div>
   );
@@ -231,7 +236,7 @@ function DashboardPage() {
           <div className="card-header"><span className="card-title">Provider Distribution</span></div>
           <ResponsiveContainer width="100%" height={280}>
             <PieChart>
-              <Pie data={providerData} cx="50%" cy="50%" innerRadius={60} outerRadius={100} dataKey="value" label={({ name, percent }: { name: string; percent: number }) => `${name} (${(percent * 100).toFixed(0)}%)`}>
+              <Pie data={providerData} cx="50%" cy="50%" innerRadius={60} outerRadius={100} dataKey="value" label={({ name, percent }) => `${name ?? ""} (${((percent ?? 0) * 100).toFixed(0)}%)`}>
                 {providerData.map((_, i) => <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />)}
               </Pie>
               <Tooltip contentStyle={{ background: "#16161f", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 8, fontSize: 12 }} />

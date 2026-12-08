@@ -3,6 +3,69 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-08 — V2 M1: safe and correct
+
+### Security
+- **Original PII is never stored.** Masking is now per request and in memory (`PII.PIIMasker`); the
+  global `pii_mapping.json` is gone and untracked (`git rm --cached`; history kept, contents were
+  test data). The audit log records entity types and counts only (`pii=EMAIL_ADDRESS:1`).
+  Presidio's own DEBUG logger, which printed the words around detected entities, is pinned to WARNING.
+- **Numbered placeholders and restoration.** Each distinct value gets its own placeholder
+  (`<EMAIL_1>`, `<EMAIL_2>`; repeats reuse theirs), overlapping detections keep the longest span,
+  and placeholders are restored in the response returned to the caller (`pii.restore_pii`, default
+  on). Stored responses stay masked.
+- **Cache scoped per caller.** Keys hash the caller scope (user, later API key), model, sampling
+  parameters and masked messages. A hit is restored with the current request's own values.
+- **No default credentials.** `JWT_SECRET_KEY` is required at startup (clear error with a generate
+  command) unless `DEMO_MODE=true`, which generates one per process. Users are seeded only in demo
+  mode, with random passwords. A fresh install reports `needs_setup` and the dashboard shows a
+  "Create your admin" screen (`GET /setup/status`, `POST /setup`, works once).
+- **Login throttling** (5 failures per username+IP in 5 minutes → 429 with `Retry-After`);
+  disabled users are rejected at login and with existing tokens.
+- **CORS allow-list** from `CORS_ORIGINS`; credentials are never allowed (bearer tokens only).
+- `/admin/prompt` (skipped masking, guardrails and limits) **removed**. `/ready` returns status
+  only. Provider keys moved to `/admin/provider-keys`, always encrypted (derived from the JWT secret
+  if `ENCRYPTION_KEY` is unset; never plaintext) and listed with the last 4 characters only.
+
+### Fixed
+- **Errors are errors.** All providers failing → HTTP 502 JSON (`error.code=provider_error`), not
+  costed, stored with `status=error`. Rate limit → 429, guardrail block → 422 with the rule name,
+  masking failure → 503, policy deny → 403, unknown model → 404. Every request (including blocked
+  ones) is stored once with a status and a per-stage trace.
+- **Async all the way.** Providers use `AsyncOpenAI`, `AsyncAnthropic` and `google-genai`
+  (replacing the deprecated `google-generativeai`); retry backoff uses `asyncio.sleep`; masking runs
+  in a worker thread. A slow provider no longer blocks other requests.
+- **Real costs.** Provider-reported token usage is used when available; prices moved to
+  `gateway_config.yaml` (USD per 1M tokens); a model without a price is recorded with cost `null`
+  instead of being priced as gpt-4o-mini. Cache hits cost $0.
+- **Honest fallback.** Fallback goes only to equivalent models mapped in `routing.fallbacks` and
+  records `fallback_from`; a model without a mapping fails instead of being silently swapped.
+  Non-retryable provider errors (400/401/403/404/422) skip straight to the next candidate.
+- Model IDs updated (`claude-sonnet-4-5`, `claude-haiku-4-5`, `gemini-2.5-flash`, ...).
+- **Atomic rate limits.** `reserve()` checks and records in one locked transaction (10 concurrent
+  requests against a limit of 3 → exactly 3 pass); tokens are added when the request finishes.
+- **Post-response guardrails enforce.** Rules can `block` (response withheld, 422), `redact`
+  (matches replaced with `[REDACTED]`) or `warn`, on both stages. Rules are validated on save.
+
+### Added
+- `pipeline.py`: one request pipeline (policy → budget → guardrails → PII → cache → provider →
+  output guardrails → cost → storage) shared by `/prompt` and the upcoming `/v1` API.
+- Provider types `openai_compatible` (Groq, Ollama, vLLM, OpenRouter) and `demo` (`demo/echo`,
+  no key, deterministic reply describing what the gateway did).
+- Edit and toggle endpoints (`PUT`) for policies, rate limits and guardrails; `POST
+  /admin/guardrails/test`; `PATCH /users/{id}` (role, department, disable).
+- `DATABASE_URL`, and a versioned schema init (`schema_version`) replacing runtime `ALTER` hacks.
+- Pinned `requirements.txt` / `requirements-dev.txt`, `pyproject.toml` (pytest + ruff config).
+
+### Verification
+- `pytest`: 58 tests, run against a temporary database with fake providers and blank provider
+  keys (`tests/conftest.py` asserts the DB is the temp one). New tests cover every SEC/COR item,
+  including a check that no original PII appears anywhere in the database or logs.
+- `ruff check .` clean; dashboard `tsc` and `next build` pass (lint has 6 errors that already exist
+  on `main`; the M3 rebuild replaces that file).
+- Live smoke on port 8100: setup → `/prompt` with `demo/echo` masked 2 entities and returned the
+  `X-Gateway-*` headers; a model with no key returned 502 naming the missing variables.
+
 ## 2026-12-07
 
 ### Fixed

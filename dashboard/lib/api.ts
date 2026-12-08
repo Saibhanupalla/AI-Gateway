@@ -31,10 +31,36 @@ export async function login(username: string, password: string) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ username, password }),
   });
-  if (!res.ok) throw new Error("Login failed");
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || "Login failed");
+  }
   const data = await res.json();
   localStorage.setItem("token", data.access_token);
   localStorage.setItem("username", username);
+  return data;
+}
+
+export async function getSetupStatus(): Promise<{ needs_setup: boolean; demo_mode: boolean }> {
+  const res = await fetch(`${API_BASE}/setup/status`);
+  if (!res.ok) throw new Error("Failed to get setup status");
+  return res.json();
+}
+
+export async function createFirstAdmin(username: string, password: string) {
+  const res = await fetch(`${API_BASE}/setup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const detail = Array.isArray(body.detail) ? body.detail.map((d: { msg: string }) => d.msg).join("; ") : body.detail;
+    throw new Error(detail || "Setup failed");
+  }
+  const data = await res.json();
+  localStorage.setItem("token", data.access_token);
+  localStorage.setItem("username", data.username);
   return data;
 }
 

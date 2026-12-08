@@ -1,42 +1,88 @@
-# AI Gateway Configuration
+# AI Gateway configuration
 # ========================
-# This file controls provider routing, fallback chains, and feature flags.
+# Providers, models, fallbacks, prices and pipeline options.
+# Secrets never go here: each provider names the environment variable that holds its key.
+#
+# Provider types: openai, anthropic, google, openai_compatible (any server speaking the
+# OpenAI chat API: Groq, Ollama, vLLM, OpenRouter, LM Studio...).
+# A provider without a key is skipped at request time; disable it to hide its models.
 
 providers:
   openai:
+    type: openai
     api_key_env: OPENAI_API_KEY
-    models:
-      - gpt-4o
-      - gpt-4o-mini
-      - gpt-3.5-turbo
-      - gpt-4
-      - gpt-4-turbo
-    enabled: true
+    models: [gpt-4o, gpt-4o-mini, gpt-4.1, gpt-4.1-mini]
 
   anthropic:
+    type: anthropic
     api_key_env: ANTHROPIC_API_KEY
-    models:
-      - claude-sonnet-4
-      - claude-haiku-4
-    enabled: true
+    models: [claude-sonnet-4-5, claude-haiku-4-5, claude-opus-4-1]
 
   google:
+    type: google
     api_key_env: GOOGLE_API_KEY
-    models:
-      - gemini-2.0-flash
-      - gemini-2.5-pro
-    enabled: true
+    models: [gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.5-pro]
+
+  groq:
+    type: openai_compatible
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    models: [llama-3.3-70b-versatile, llama-3.1-8b-instant]
+
+  ollama:
+    type: openai_compatible
+    base_url: http://localhost:11434/v1
+    base_url_env: OLLAMA_BASE_URL
+    requires_key: false
+    models: [llama3.2]
+    enabled: false   # set to true once `ollama pull llama3.2` has run
+
+  demo:
+    type: demo       # built-in, needs no key; replies with what the gateway did
+    requires_key: false
+    models: [demo/echo]
 
 routing:
   default_model: gpt-4o-mini
-  fallback_chain:
-    - openai
-    - anthropic
-    - google
+  timeout_seconds: 60
   retry:
-    max_attempts: 3
-    backoff_base_seconds: 1.0
+    max_attempts: 2
+    backoff_base_seconds: 0.5
+  # When every attempt on a model's own provider fails, try these equivalents in order.
+  # A model with no entry fails instead of being silently swapped.
+  fallbacks:
+    gpt-4o: [claude-sonnet-4-5, gemini-2.5-pro]
+    gpt-4o-mini: [claude-haiku-4-5, gemini-2.5-flash]
+    gpt-4.1: [claude-sonnet-4-5, gemini-2.5-pro]
+    gpt-4.1-mini: [claude-haiku-4-5, gemini-2.5-flash]
+    claude-sonnet-4-5: [gpt-4o, gemini-2.5-pro]
+    claude-haiku-4-5: [gpt-4o-mini, gemini-2.5-flash]
+    gemini-2.5-flash: [gpt-4o-mini, claude-haiku-4-5]
+    gemini-2.5-pro: [gpt-4o, claude-sonnet-4-5]
 
 cache:
   enabled: true
   ttl_seconds: 3600
+
+pii:
+  # Presidio entity types to mask before a prompt leaves the gateway.
+  entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IP_ADDRESS, US_SSN, IBAN_CODE, LOCATION]
+  score_threshold: 0.35
+  restore_pii: true   # put original values back into the response returned to the caller
+
+# USD per 1M tokens. Models missing here are recorded with cost = null, never guessed.
+pricing:
+  gpt-4o:                  {input_per_1m: 2.50, output_per_1m: 10.00}
+  gpt-4o-mini:             {input_per_1m: 0.15, output_per_1m: 0.60}
+  gpt-4.1:                 {input_per_1m: 2.00, output_per_1m: 8.00}
+  gpt-4.1-mini:            {input_per_1m: 0.40, output_per_1m: 1.60}
+  claude-sonnet-4-5:       {input_per_1m: 3.00, output_per_1m: 15.00}
+  claude-haiku-4-5:        {input_per_1m: 1.00, output_per_1m: 5.00}
+  claude-opus-4-1:         {input_per_1m: 15.00, output_per_1m: 75.00}
+  gemini-2.5-flash:        {input_per_1m: 0.30, output_per_1m: 2.50}
+  gemini-2.5-flash-lite:   {input_per_1m: 0.10, output_per_1m: 0.40}
+  gemini-2.5-pro:          {input_per_1m: 1.25, output_per_1m: 10.00}
+  llama-3.3-70b-versatile: {input_per_1m: 0.59, output_per_1m: 0.79}
+  llama-3.1-8b-instant:    {input_per_1m: 0.05, output_per_1m: 0.08}
+  llama3.2:                {input_per_1m: 0.00, output_per_1m: 0.00}
+  demo/echo:               {input_per_1m: 0.00, output_per_1m: 0.00}

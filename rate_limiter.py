@@ -1,16 +1,24 @@
 """
 Token-aware rate limiter.
 
-Enforces per-user, per-department, and global token/request budgets
-stored in the RateLimit database table.
+Enforces per-user, per-department, per-API-key and global token/request budgets stored in the
+RateLimit table. `reserve()` checks every applicable rule and records the request in one locked
+transaction, so concurrent requests cannot both pass a limit with one slot left; `finalize()`
+adds the token count once the response is known.
 """
 import logging
-from datetime import datetime, timezone, timedelta
+import threading
+from datetime import datetime, timezone
 from typing import Optional
-from sqlmodel import select, col
-from database import get_session, RateLimit, RateLimitUsage
+
+from sqlmodel import col, select
+
+from database import RateLimit, RateLimitUsage, get_session
 
 logger = logging.getLogger("ai_gateway.rate_limiter")
+
+# One process serves the gateway (SQLite), so a process lock makes check+record atomic.
+_lock = threading.Lock()
 
 
 class RateLimitExceeded(Exception):
@@ -27,25 +35,29 @@ def _get_window_start(window: str) -> datetime:
         return now.replace(second=0, microsecond=0)
     elif window == "hour":
         return now.replace(minute=0, second=0, microsecond=0)
-    elif window == "day":
-        return now.replace(hour=0, minute=0, second=0, microsecond=0)
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _applies(rule: RateLimit, username: str, department: Optional[str]) -> bool:
+def _applies(rule: RateLimit, username: str, department: Optional[str],
+             api_key_id: Optional[int] = None) -> bool:
     if rule.scope == "user":
         return rule.target == username
     if rule.scope == "department":
-        return rule.target == department
+        return department is not None and rule.target == department
+    if rule.scope == "key":
+        return api_key_id is not None and rule.target == str(api_key_id)
     return True  # global
+
+
+def _active_rules(session) -> list[RateLimit]:
+    return [r for r in session.exec(select(RateLimit)).all() if r.is_active is not False]
 
 
 def _window_usage(session, rule: RateLimit, username: Optional[str] = None) -> tuple[int, int]:
     """Tokens and requests counted against a rule in its current window.
 
-    User rules always count only their own user. For department and global
-    rules, which are shared pools, pass ``username`` to get one user's share,
-    or omit it for the whole pool.
+    User and key rules always count only their own subject. For department and global rules,
+    which are shared pools, pass ``username`` to get one user's share, or omit it for the pool.
     """
     query = select(RateLimitUsage).where(
         RateLimitUsage.rate_limit_id == rule.id,
@@ -53,51 +65,75 @@ def _window_usage(session, rule: RateLimit, username: Optional[str] = None) -> t
     )
     if rule.scope == "user":
         query = query.where(RateLimitUsage.username == rule.target)
+    elif rule.scope == "key":
+        query = query.where(RateLimitUsage.api_key_id == int(rule.target or 0))
     elif username is not None:
         query = query.where(RateLimitUsage.username == username)
     usages = session.exec(query).all()
-    return sum(u.tokens_used for u in usages), len(usages)
+    return sum(u.tokens_used or 0 for u in usages), len(usages)
 
 
-def check_rate_limit(
-    username: str,
-    department: Optional[str] = None,
-) -> None:
+def _describe(rule: RateLimit) -> str:
+    return f"{rule.scope}={rule.target or 'all'} per {rule.window}"
+
+
+def reserve(username: str, department: Optional[str] = None,
+            api_key_id: Optional[int] = None) -> list[int]:
+    """Check all applicable limits and count this request against them, atomically.
+
+    Returns the usage row ids to pass to `finalize()`. Raises RateLimitExceeded.
     """
-    Check all applicable rate limits for a user.
-    Raises RateLimitExceeded if any limit is breached.
-    """
+    with _lock:
+        session = get_session()
+        try:
+            rules = [r for r in _active_rules(session) if _applies(r, username, department, api_key_id)]
+            for rule in rules:
+                total_tokens, total_requests = _window_usage(session, rule)
+                if rule.max_tokens and total_tokens >= rule.max_tokens:
+                    raise RateLimitExceeded(
+                        f"Token limit exceeded ({total_tokens}/{rule.max_tokens}) for {_describe(rule)}",
+                        retry_after_seconds=_seconds_until_window_end(rule.window),
+                    )
+                if rule.max_requests and total_requests >= rule.max_requests:
+                    raise RateLimitExceeded(
+                        f"Request limit exceeded ({total_requests}/{rule.max_requests}) for {_describe(rule)}",
+                        retry_after_seconds=_seconds_until_window_end(rule.window),
+                    )
+            now = datetime.now(timezone.utc).isoformat()
+            rows = [
+                RateLimitUsage(rate_limit_id=r.id, username=username, api_key_id=api_key_id,
+                               tokens_used=0, timestamp=now)
+                for r in rules
+            ]
+            session.add_all(rows)
+            session.commit()
+            return [row.id for row in rows]
+        finally:
+            session.close()
+
+
+def finalize(usage_ids: list[int], tokens_used: int) -> None:
+    """Record the finished request's tokens on its reserved usage rows."""
+    if not usage_ids:
+        return
     session = get_session()
     try:
-        for rule in session.exec(select(RateLimit)).all():
-            if not _applies(rule, username, department):
-                continue
-            total_tokens, total_requests = _window_usage(session, rule)
-
-            if rule.max_tokens and total_tokens >= rule.max_tokens:
-                raise RateLimitExceeded(
-                    f"Token limit exceeded ({total_tokens}/{rule.max_tokens}) "
-                    f"for {rule.scope}={rule.target or 'all'} per {rule.window}",
-                    retry_after_seconds=_seconds_until_window_end(rule.window),
-                )
-            if rule.max_requests and total_requests >= rule.max_requests:
-                raise RateLimitExceeded(
-                    f"Request limit exceeded ({total_requests}/{rule.max_requests}) "
-                    f"for {rule.scope}={rule.target or 'all'} per {rule.window}",
-                    retry_after_seconds=_seconds_until_window_end(rule.window),
-                )
+        for row in session.exec(select(RateLimitUsage).where(col(RateLimitUsage.id).in_(usage_ids))).all():
+            row.tokens_used = tokens_used or 0
+            session.add(row)
+        session.commit()
     finally:
         session.close()
 
 
-def get_limit_status(username: str, department: Optional[str] = None) -> list[dict]:
-    """Current-window usage of every limit that applies to a user, counted
-    exactly as check_rate_limit counts it."""
+def get_limit_status(username: str, department: Optional[str] = None,
+                     api_key_id: Optional[int] = None) -> list[dict]:
+    """Current-window usage of every limit that applies, counted exactly as reserve() counts it."""
     session = get_session()
     try:
         status = []
-        for rule in session.exec(select(RateLimit)).all():
-            if not _applies(rule, username, department):
+        for rule in _active_rules(session):
+            if not _applies(rule, username, department, api_key_id):
                 continue
             used_tokens, used_requests = _window_usage(session, rule)
             own_tokens, own_requests = _window_usage(session, rule, username)
@@ -119,25 +155,16 @@ def get_limit_status(username: str, department: Optional[str] = None) -> list[di
         session.close()
 
 
-def record_usage(
-    username: str,
-    tokens_used: int,
-    department: Optional[str] = None,
-):
-    """Record a request's token usage against all applicable rate limit rules."""
+def record_usage(username: str, tokens_used: int, department: Optional[str] = None,
+                 api_key_id: Optional[int] = None):
+    """Record usage against all applicable rules without checking them (used for seeding/tests)."""
     session = get_session()
     try:
-        for rule in session.exec(select(RateLimit)).all():
-            if not _applies(rule, username, department):
-                continue
-
-            usage = RateLimitUsage(
-                rate_limit_id=rule.id,
-                username=username,
-                tokens_used=tokens_used,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-            )
-            session.add(usage)
+        now = datetime.now(timezone.utc).isoformat()
+        for rule in _active_rules(session):
+            if _applies(rule, username, department, api_key_id):
+                session.add(RateLimitUsage(rate_limit_id=rule.id, username=username,
+                                           api_key_id=api_key_id, tokens_used=tokens_used, timestamp=now))
         session.commit()
     finally:
         session.close()

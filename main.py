@@ -1,45 +1,55 @@
 """
-AI Gateway — Main FastAPI Application
+AI Gateway — FastAPI application.
 
-Enterprise-grade LLM proxy with multi-provider routing, PII masking,
-rate limiting, response caching, guardrails, and audit logging.
+Self-hostable LLM gateway: one endpoint in front of OpenAI, Anthropic, Google and
+OpenAI-compatible servers that masks personal data, enforces budgets and guardrails, caches,
+falls back between providers and records where every token and dollar went.
 """
-import os
-import time
 import logging
-import json
+import threading
+import time
 from contextlib import asynccontextmanager
-from datetime import timedelta, datetime, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, status, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from sqlmodel import select
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlmodel import select
 
-from dotenv import load_dotenv
-load_dotenv()
-
+from audit import log_audit
 from auth import (
-    User, authenticate_user, create_access_token, get_current_user,
-    check_admin_role, ACCESS_TOKEN_EXPIRE_MINUTES, seed_users
+    User,
+    admin_exists,
+    authenticate_user,
+    check_admin_role,
+    create_access_token,
+    create_user_in_db,
+    ensure_role,
+    get_current_user,
+    login_throttle,
 )
+from config import load_config, settings
 from database import (
-    Prompt, AuditLog, get_session, init_db, Role,
-    User as DBUser, PolicyRule, RateLimit, Guardrail, PromptTemplate, VirtualKey,
+    AuditLog,
+    Guardrail,
+    PolicyRule,
+    Prompt,
+    PromptTemplate,
+    RateLimit,
+    Role,
+    get_session,
+    init_db,
 )
-from cost import estimate_cost
-from config import load_config
-from router import route_request
+from database import User as DBUser
+from guardrails import BUILTIN_CHECKS, test_rule, validate_rule
+from pipeline import Caller, ChatRequest, GatewayError, complete, prepare
 from providers import LLMMessage
-from rate_limiter import check_rate_limit, get_limit_status, record_usage, RateLimitExceeded
-from cache import get_cached_response, store_cached_response
-from guardrails import run_pre_request_guardrails, run_post_response_guardrails
-
-# ─── Logging Setup ───────────────────────────────────────────────────────────
+from rate_limiter import get_limit_status
+from router import provider_available
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,96 +57,121 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ai_gateway")
 
-# ─── App Init ────────────────────────────────────────────────────────────────
+VERSION = "2.0.0"
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Warm the Presidio engines (spaCy model load) so the first request doesn't pay for it."""
+    """Warm the Presidio analyzer (spaCy model load) so the first request doesn't pay for it."""
     try:
-        from PII import get_engines
-        get_engines()
-        logger.info("PII engines loaded")
+        from PII import get_engine
+        get_engine()
+        logger.info("PII engine loaded")
     except Exception as e:
-        logger.error(f"PII engine warm-up failed; /prompt will return 503 until it loads ({type(e).__name__})")
+        logger.error(f"PII engine warm-up failed; prompts will return 503 until it loads ({type(e).__name__})")
     yield
 
 
 app = FastAPI(
     title="AI Gateway",
-    description="Enterprise LLM Gateway with multi-provider routing, PII masking, and governance",
-    version="2.0.0",
+    description="Self-hostable LLM gateway with PII masking, budgets, guardrails, caching and fallback.",
+    version=VERSION,
     lifespan=lifespan,
 )
 
-# CORS — allow the React dashboard
+# Bearer tokens only (no cookies), so credentials are never needed cross-origin.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:5173", "*"],
-    allow_credentials=True,
+    allow_origins=settings.cors_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Gateway-Request-Id", "X-Gateway-Cache", "X-Gateway-Masked", "X-Gateway-Cost-USD",
+                    "Retry-After"],
 )
 
-# Init DB and seed default users
 init_db()
-seed_users()
-
-# Load gateway config
-gateway_config = load_config()
-
-
-# ─── Policy Engine ───────────────────────────────────────────────────────────
-
-class PolicyEngine:
-    """Reads PolicyRule entries from DB. Deny rules take precedence over allow."""
-
-    def _match_rule(self, rule: PolicyRule, resource: str, action: str, user: User):
-        if rule.resource and rule.resource != resource:
-            return False
-        if rule.action and rule.action != action:
-            return False
-        if rule.target_role and rule.target_role != getattr(user, 'role', None):
-            return False
-        if rule.target_department and rule.target_department != getattr(user, 'department', None):
-            return False
-        return True
-
-    def is_allowed(self, user: User, resource: str, action: str) -> bool:
-        session = get_session()
-        try:
-            rules = session.exec(select(PolicyRule)).all()
-        finally:
-            session.close()
-
-        for r in rules:
-            if self._match_rule(r, resource, action, user):
-                if r.effect.lower() == 'deny':
-                    return False
-        return True
+if settings.demo_mode:
+    from demo import seed_demo
+    seed_demo()
 
 
-policy_engine = PolicyEngine()
+# ─── Errors ──────────────────────────────────────────────────────────────────
+
+def error_body(status_code: int, code: str, message: str, request_id: Optional[str] = None, **extra) -> dict:
+    """`detail` for existing clients, `error` in the OpenAI shape so SDKs surface the message."""
+    body = {"detail": message,
+            "error": {"message": message, "type": code, "code": code, "request_id": request_id}}
+    body.update(extra)
+    return body
 
 
-# ─── Request/Response Models ─────────────────────────────────────────────────
+@app.exception_handler(GatewayError)
+async def gateway_error_handler(request: Request, exc: GatewayError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=error_body(exc.status_code, exc.code, exc.message, exc.request_id, **exc.extra),
+        headers=exc.headers,
+    )
+
+
+@app.middleware("http")
+async def request_logger(request: Request, call_next):
+    start = time.time()
+    response = await call_next(request)
+    elapsed = round((time.time() - start) * 1000, 2)
+    logger.info(f"{request.method} {request.url.path} -> {response.status_code} ({elapsed}ms)")
+    return response
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+# ─── Request models ──────────────────────────────────────────────────────────
 
 class PromptRequest(BaseModel):
     prompt: str
     model: Optional[str] = None
+    system: Optional[str] = None
+    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=32000)
     template_id: Optional[int] = None
     template_vars: Optional[dict] = None
+
 
 class Token(BaseModel):
     access_token: str
     token_type: str
 
+
+class SetupRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=8, max_length=256)
+    full_name: Optional[str] = None
+    email: Optional[str] = None
+
+
 class CreateUserRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=8, max_length=256)
+    full_name: Optional[str] = None
+    email: Optional[str] = None
+    role: str = "user"
+    department: Optional[str] = None
+
+
+class UpdateUserRequest(BaseModel):
     full_name: Optional[str] = None
     email: Optional[str] = None
     role: Optional[str] = None
     department: Optional[str] = None
+    disabled: Optional[bool] = None
+
 
 class PolicyRequest(BaseModel):
     effect: str
@@ -144,22 +179,36 @@ class PolicyRequest(BaseModel):
     action: Optional[str] = None
     target_role: Optional[str] = None
     target_department: Optional[str] = None
+    is_active: Optional[bool] = True
+
 
 class RateLimitRequest(BaseModel):
-    scope: str  # 'user', 'department', 'global'
+    scope: str
     target: Optional[str] = None
     window: str = "hour"
-    max_tokens: Optional[int] = None
-    max_requests: Optional[int] = None
+    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_requests: Optional[int] = Field(default=None, ge=1)
+    is_active: Optional[bool] = True
+
 
 class GuardrailRequest(BaseModel):
-    name: str
-    stage: str  # 'pre' or 'post'
+    name: str = Field(min_length=1, max_length=120)
+    stage: str
     check_type: str
     config_json: Optional[str] = None
     action: str = "block"
     target_model: Optional[str] = None
     target_department: Optional[str] = None
+    is_active: Optional[bool] = True
+
+
+class GuardrailTestRequest(BaseModel):
+    check_type: str
+    config_json: Optional[str] = None
+    action: str = "block"
+    stage: str = "pre"
+    text: str
+
 
 class TemplateRequest(BaseModel):
     name: str
@@ -167,179 +216,146 @@ class TemplateRequest(BaseModel):
     model_hint: Optional[str] = None
     description: Optional[str] = None
 
-class VirtualKeyRequest(BaseModel):
+
+class ProviderKeyRequest(BaseModel):
     provider: str
     key_name: str
-    api_key: str
+    api_key: str = Field(min_length=8)
 
 
-# ─── Helpers ─────────────────────────────────────────────────────────────────
-
-def log_audit(
-    user_id: Optional[int] = None,
-    action: Optional[str] = None,
-    details: Optional[str] = None,
-    masked_prompt: Optional[str] = None,
-    username: Optional[str] = None,
-    tokens_used: Optional[int] = None,
-    cost_usd: Optional[float] = None,
-):
-    """Write a structured audit log entry."""
-    logger.info(f"[AUDIT] user={username} action={action} tokens={tokens_used} cost={cost_usd}")
-    session = get_session()
-    audit = AuditLog(
-        user_id=user_id,
-        action=action,
-        timestamp=datetime.now(timezone.utc).isoformat(),
-        details=details,
-        masked_prompt=masked_prompt,
-        username=username,
-        tokens_used=tokens_used,
-        cost_usd=cost_usd,
-    )
-    session.add(audit)
-    session.commit()
-    session.close()
-
-
-def _ensure_db_user(current_user: User) -> DBUser:
-    """Get or create the DB row for an authenticated user."""
-    session = get_session()
-    db_user = session.exec(select(DBUser).where(DBUser.username == current_user.username)).first()
-    if not db_user:
-        from auth import get_user
-        auth_user = get_user(current_user.username)
-        hashed = auth_user.hashed_password if auth_user else ""
-        role_id = None
-        if auth_user and getattr(auth_user, "role", None):
-            role_row = session.exec(select(Role).where(Role.name == auth_user.role)).first()
-            if not role_row:
-                role_row = Role(name=auth_user.role)
-                session.add(role_row)
-                session.commit()
-                session.refresh(role_row)
-            role_id = role_row.id
-        kwargs = {
-            "username": current_user.username,
-            "full_name": getattr(auth_user, "full_name", None) if auth_user else None,
-            "email": getattr(auth_user, "email", None) if auth_user else None,
-            "hashed_password": hashed,
-            "disabled": False,
-        }
-        if role_id is not None:
-            kwargs["role_id"] = role_id
-        db_user = DBUser(**kwargs)
-        session.add(db_user)
-        session.commit()
-        session.refresh(db_user)
-    session.close()
-    return db_user
-
-
-# ─── Middleware ───────────────────────────────────────────────────────────────
-
-@app.middleware("http")
-async def request_logger(request: Request, call_next):
-    start = time.time()
-    response = await call_next(request)
-    elapsed = round((time.time() - start) * 1000, 2)
-    logger.info(f"{request.method} {request.url.path} → {response.status_code} ({elapsed}ms)")
-    return response
-
-
-# ─── Auth Endpoints ──────────────────────────────────────────────────────────
-
-@app.post("/token", response_model=Token)
-async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
-    user = authenticate_user(form_data.username, form_data.password)
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    access_token = create_access_token(
-        data={"sub": user.username},
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    log_audit(action="login", details=f"username={form_data.username}", username=form_data.username)
-    return {"access_token": access_token, "token_type": "bearer"}
-
-
-@app.post("/users")
-async def create_user(request: CreateUserRequest, current_user: User = Depends(check_admin_role)):
-    session = get_session()
-    role_name = request.role or "user"
-    role = session.exec(select(Role).where(Role.name == role_name)).first()
-    if not role:
-        role = Role(name=role_name)
-        session.add(role)
-        session.commit()
-        session.refresh(role)
-
-    existing = session.exec(select(DBUser).where(DBUser.username == request.username)).first()
-    if existing:
-        session.close()
-        raise HTTPException(status_code=400, detail="username already exists")
-
-    from auth import create_user_in_db
-    try:
-        created = create_user_in_db(request.username, request.password, request.full_name, request.email, role.name)
-    except ValueError:
-        session.close()
-        raise HTTPException(status_code=400, detail="username already exists")
-
-    if request.department:
-        db_user_row = session.exec(select(DBUser).where(DBUser.username == created.username)).first()
-        if db_user_row:
-            db_user_row.department = request.department
-            session.add(db_user_row)
-            session.commit()
-
-    log_audit(action="create_user", details=f"created={created.username} by={current_user.username}", username=created.username)
-    session.close()
-    return {"username": created.username, "email": created.email, "full_name": created.full_name, "role": role.name}
-
-
-# ─── Health & Info ───────────────────────────────────────────────────────────
+# ─── Health, info and first-run setup ────────────────────────────────────────
 
 @app.get("/")
 def root():
-    return {"message": "AI Gateway v2.0", "status": "running"}
+    return {"message": f"AI Gateway v{VERSION}", "status": "running"}
 
 
 @app.get("/health")
 def health():
-    """Health check for container orchestrators."""
-    return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {"status": "healthy", "timestamp": _now(), "demo_mode": settings.demo_mode}
 
 
 @app.get("/ready")
 def readiness():
-    """Readiness probe — checks DB connectivity."""
     try:
         session = get_session()
         session.exec(select(Role)).first()
         session.close()
         return {"status": "ready"}
-    except Exception as e:
-        return JSONResponse(status_code=503, content={"status": "not ready", "error": str(e)})
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "not ready"})
+
+
+@app.get("/setup/status")
+def setup_status():
+    return {"needs_setup": not settings.demo_mode and not admin_exists(), "demo_mode": settings.demo_mode}
+
+
+_setup_lock = threading.Lock()
+
+
+@app.post("/setup")
+def run_setup(req: SetupRequest):
+    """Create the first admin. Only works while no active admin exists."""
+    with _setup_lock:
+        if settings.demo_mode or admin_exists():
+            raise HTTPException(status_code=409, detail="Setup is already complete")
+        try:
+            created = create_user_in_db(req.username, req.password, req.full_name, req.email, "admin")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="username already exists")
+    log_audit(action="setup_admin", username=created.username, user_id=created.id,
+              details=f"first admin created: {created.username}")
+    token = create_access_token({"sub": created.username})
+    return {"access_token": token, "token_type": "bearer", "username": created.username}
+
+
+# ─── Auth ────────────────────────────────────────────────────────────────────
+
+@app.post("/token", response_model=Token)
+def login_for_access_token(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
+    ip = _client_ip(request)
+    wait = login_throttle.retry_after(form_data.username, ip)
+    if wait:
+        raise HTTPException(status_code=429, detail=f"Too many failed attempts. Try again in {wait} s.",
+                            headers={"Retry-After": str(wait)})
+    user = authenticate_user(form_data.username, form_data.password)
+    if not user:
+        login_throttle.record_failure(form_data.username, ip)
+        log_audit(action="login_failed", username=form_data.username, details=f"ip={ip}")
+        raise HTTPException(status_code=401, detail="Incorrect username or password",
+                            headers={"WWW-Authenticate": "Bearer"})
+    if user.disabled:
+        raise HTTPException(status_code=403, detail="This account is disabled")
+    login_throttle.reset(form_data.username, ip)
+    log_audit(action="login", username=user.username, user_id=user.id, details=f"ip={ip}")
+    return {"access_token": create_access_token({"sub": user.username}), "token_type": "bearer"}
+
+
+# ─── Users ───────────────────────────────────────────────────────────────────
+
+def _user_dict(session, u: DBUser) -> dict:
+    role = session.get(Role, u.role_id) if u.role_id else None
+    return {"id": u.id, "username": u.username, "full_name": u.full_name, "email": u.email,
+            "role": role.name if role else "user", "department": u.department, "disabled": u.disabled,
+            "created_at": u.created_at}
+
+
+@app.post("/users")
+def create_user(request: CreateUserRequest, current_user: User = Depends(check_admin_role)):
+    if request.role not in ("admin", "user"):
+        raise HTTPException(status_code=400, detail="role must be 'admin' or 'user'")
+    try:
+        created = create_user_in_db(request.username, request.password, request.full_name, request.email,
+                                    request.role, request.department)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="username already exists")
+    log_audit(action="create_user", username=current_user.username, user_id=current_user.id,
+              details=f"created={created.username} role={created.role}")
+    return {"id": created.id, "username": created.username, "email": created.email,
+            "full_name": created.full_name, "role": created.role, "department": created.department}
+
+
+@app.patch("/users/{user_id}")
+def update_user(user_id: int, req: UpdateUserRequest, current_user: User = Depends(check_admin_role)):
+    session = get_session()
+    try:
+        u = session.get(DBUser, user_id)
+        if not u:
+            raise HTTPException(status_code=404, detail="user not found")
+        if u.id == current_user.id and (req.disabled or (req.role and req.role != "admin")):
+            raise HTTPException(status_code=400, detail="You cannot disable or demote your own account")
+        changes = req.model_dump(exclude_unset=True)
+        if "role" in changes:
+            if changes["role"] not in ("admin", "user"):
+                raise HTTPException(status_code=400, detail="role must be 'admin' or 'user'")
+            u.role_id = ensure_role(session, changes.pop("role")).id
+        for k, v in changes.items():
+            setattr(u, k, v)
+        session.add(u)
+        session.commit()
+        session.refresh(u)
+        out = _user_dict(session, u)
+    finally:
+        session.close()
+    log_audit(action="update_user", username=current_user.username, user_id=current_user.id,
+              details=f"user={user_id} fields={','.join(sorted(req.model_dump(exclude_unset=True)))}")
+    return out
 
 
 @app.get("/users/me/", response_model=User)
-async def read_users_me(current_user: User = Depends(get_current_user)):
+def read_users_me(current_user: User = Depends(get_current_user)):
     return current_user
 
 
 @app.get("/users/me/usage")
-async def read_my_usage(current_user: User = Depends(get_current_user)):
+def read_my_usage(current_user: User = Depends(get_current_user)):
     """The caller's own allowance and usage, for the dashboard usage meter.
 
     `percent` is the fullest limit that applies, measured the same way the
     rate limiter enforces it; it is null when no limit applies.
     """
-    department = getattr(current_user, "department", None)
-    limits = get_limit_status(current_user.username, department)
+    limits = get_limit_status(current_user.username, current_user.department)
     for lim in limits:
         shares = []
         if lim["max_tokens"]:
@@ -352,10 +368,7 @@ async def read_my_usage(current_user: User = Depends(get_current_user)):
 
     session = get_session()
     try:
-        db_user = session.exec(select(DBUser).where(DBUser.username == current_user.username)).first()
-        prompts = (
-            session.exec(select(Prompt).where(Prompt.user_id == db_user.id)).all() if db_user else []
-        )
+        prompts = session.exec(select(Prompt).where(Prompt.user_id == current_user.id)).all()
     finally:
         session.close()
 
@@ -377,436 +390,389 @@ async def read_my_usage(current_user: User = Depends(get_current_user)):
     }
 
 
+# ─── Gateway config ──────────────────────────────────────────────────────────
+
 @app.get("/gateway/config")
-async def get_gateway_info(current_user: User = Depends(check_admin_role)):
-    """Return the current gateway configuration (admin only)."""
+def get_gateway_info(current_user: User = Depends(check_admin_role)):
     config = load_config()
     return {
+        "demo_mode": settings.demo_mode,
         "providers": {
             name: {
+                "type": p.type,
                 "models": p.models,
                 "enabled": p.enabled,
-                "has_key": bool(p.api_key),
+                "requires_key": p.requires_key,
+                "has_key": provider_available(p) if p.requires_key else None,
+                "base_url": p.resolved_base_url,
             }
             for name, p in config.providers.items()
         },
         "routing": {
             "default_model": config.routing.default_model,
-            "fallback_chain": config.routing.fallback_chain,
+            "fallbacks": config.routing.fallbacks,
             "retry_max_attempts": config.routing.retry.max_attempts,
         },
-        "cache": {
-            "enabled": config.cache.enabled,
-            "ttl_seconds": config.cache.ttl_seconds,
-        },
+        "cache": {"enabled": config.cache.enabled, "ttl_seconds": config.cache.ttl_seconds},
+        "pii": {"entities": config.pii.entities, "restore_pii": config.pii.restore_pii},
+        "cors_origins": settings.cors_origins,
     }
 
 
-# ─── Core Prompt Endpoint ───────────────────────────────────────────────────
+# ─── Prompt (legacy single-message API; /v1/chat/completions is primary) ─────
+
+def _render_template(template_id: int, variables: Optional[dict]) -> str:
+    session = get_session()
+    try:
+        template = session.get(PromptTemplate, template_id)
+    finally:
+        session.close()
+    if not template or not template.is_active:
+        raise HTTPException(status_code=404, detail="template not found")
+    rendered = template.template_text
+    for key, val in (variables or {}).items():
+        rendered = rendered.replace("{{" + key + "}}", str(val))
+    return rendered
+
 
 @app.post("/prompt")
-async def create_prompt(
-    prompt_request: PromptRequest,
-    current_user: User = Depends(get_current_user),
-):
-    start_time = time.time()
-    config = load_config()
-
-    # 1. Policy check
-    if not policy_engine.is_allowed(current_user, resource="prompt", action="create"):
-        log_audit(action="policy_denied", username=current_user.username,
-                  details=f"blocked by policy for prompt create")
-        raise HTTPException(status_code=403, detail="Action blocked by policy")
-
-    # 2. Rate limit check
-    try:
-        check_rate_limit(current_user.username, getattr(current_user, 'department', None))
-    except RateLimitExceeded as e:
-        log_audit(action="rate_limited", username=current_user.username, details=str(e))
-        return JSONResponse(
-            status_code=429,
-            content={"detail": str(e)},
-            headers={"Retry-After": str(e.retry_after_seconds)},
-        )
-
-    # 3. Resolve prompt (template or raw)
+async def create_prompt(prompt_request: PromptRequest, current_user: User = Depends(get_current_user)):
     prompt_text = prompt_request.prompt
     if prompt_request.template_id:
-        session = get_session()
-        template = session.get(PromptTemplate, prompt_request.template_id)
-        if template and template.is_active:
-            prompt_text = template.template_text
-            if prompt_request.template_vars:
-                for key, val in prompt_request.template_vars.items():
-                    prompt_text = prompt_text.replace("{{" + key + "}}", str(val))
-        session.close()
+        prompt_text = _render_template(prompt_request.template_id, prompt_request.template_vars)
+    messages = []
+    if prompt_request.system:
+        messages.append(LLMMessage("system", prompt_request.system))
+    messages.append(LLMMessage("user", prompt_text))
 
-    model = prompt_request.model or config.routing.default_model
-
-    # 4. Pre-request guardrails
-    pre_violations = run_pre_request_guardrails(
-        prompt_text, model=model, department=getattr(current_user, 'department', None)
+    ctx = await prepare(
+        Caller(user=current_user),
+        ChatRequest(messages=messages, model=prompt_request.model, temperature=prompt_request.temperature,
+                    max_tokens=prompt_request.max_tokens, source="prompt"),
     )
-    if pre_violations:
-        log_audit(action="guardrail_blocked", username=current_user.username,
-                  details=f"pre-request: {pre_violations}")
-        raise HTTPException(status_code=422, detail={"guardrail_violations": pre_violations})
-
-    # 5. PII masking — fail closed: never forward, cache, or log an unmasked prompt
-    try:
-        from PII import anonymize_text
-        masked_prompt, pii_mapping = anonymize_text(prompt_text)
-    except Exception as e:
-        logger.error(f"PII masking failed; request rejected ({type(e).__name__})")
-        log_audit(action="pii_masking_failed", username=current_user.username,
-                  details=f"error={type(e).__name__}")
-        raise HTTPException(
-            status_code=503,
-            detail="PII masking is unavailable; the prompt was not sent to any provider. Please retry later.",
-        )
-
-    # 6. Cache check
-    cache_hit = False
-    if config.cache.enabled:
-        cached = get_cached_response(model, masked_prompt, config.cache.ttl_seconds)
-        if cached:
-            cache_hit = True
-            latency_ms = round((time.time() - start_time) * 1000)
-            db_user = _ensure_db_user(current_user)
-
-            session = get_session()
-            prompt_row = Prompt(
-                user_id=db_user.id,
-                prompt_text=masked_prompt,
-                llm_response=cached["llm_response"],
-                model=cached["model"],
-                provider="cache",
-                tokens_used=cached["tokens_used"],
-                cost_usd=0.0,  # No cost for cached responses
-                cache_hit=True,
-                latency_ms=latency_ms,
-                created_at=datetime.now(timezone.utc).isoformat(),
-            )
-            session.add(prompt_row)
-            session.commit()
-            session.close()
-
-            log_audit(
-                user_id=db_user.id, action="prompt_cached",
-                username=current_user.username, masked_prompt=masked_prompt,
-                tokens_used=cached["tokens_used"], cost_usd=0.0,
-            )
-            return {
-                "masked_prompt": masked_prompt,
-                "llm_response": cached["llm_response"],
-                "model": cached["model"],
-                "provider": "cache",
-                "tokens_used": cached["tokens_used"],
-                "cost_usd": 0.0,
-                "cache_hit": True,
-                "latency_ms": latency_ms,
-            }
-
-    # 7. Route to LLM provider
-    llm_response = None
-    provider_name = "unknown"
-    try:
-        messages = [LLMMessage(role="user", content=masked_prompt)]
-        result = route_request(model=model, messages=messages, config=config)
-        llm_response = result.content
-        provider_name = result.provider
-        model = result.model  # may differ if fallback used a different model
-    except RuntimeError as e:
-        llm_response = f"Gateway error: {e}"
-        logger.error(f"All providers failed: {e}")
-
-    # 8. Post-response guardrails
-    if llm_response and not llm_response.startswith("Gateway error"):
-        post_violations = run_post_response_guardrails(
-            llm_response, model=model, department=getattr(current_user, 'department', None)
-        )
-        if post_violations:
-            logger.warning(f"Post-response guardrail warnings: {post_violations}")
-            # We don't block on post-response, just log (action='warn' in most cases)
-
-    # 9. Cost estimation
-    cost_info = estimate_cost(masked_prompt, llm_response or "", model)
-    tokens_used = cost_info["total_tokens"]
-    cost_usd = cost_info["total_cost_usd"]
-    latency_ms = round((time.time() - start_time) * 1000)
-
-    # 10. Store in DB
-    db_user = _ensure_db_user(current_user)
-    session = get_session()
-    prompt_row = Prompt(
-        user_id=db_user.id,
-        prompt_text=masked_prompt,
-        llm_response=llm_response,
-        model=model,
-        provider=provider_name,
-        tokens_used=tokens_used,
-        cost_usd=cost_usd,
-        cache_hit=False,
-        latency_ms=latency_ms,
-        created_at=datetime.now(timezone.utc).isoformat(),
+    result = await complete(ctx)
+    return JSONResponse(
+        content={
+            "request_id": result.request_id,
+            "masked_prompt": result.masked_prompt,
+            "llm_response": result.content,
+            "model": result.model,
+            "requested_model": result.requested_model,
+            "provider": result.provider,
+            "fallback_from": result.fallback_from,
+            "tokens_used": result.total_tokens,
+            "input_tokens": result.input_tokens,
+            "output_tokens": result.output_tokens,
+            "cost_usd": result.cost_usd,
+            "cache_hit": result.cache_hit,
+            "latency_ms": result.latency_ms,
+            "pii_entities": result.pii_entities,
+            "warnings": result.warnings,
+            "trace": result.trace,
+        },
+        headers=result.headers(),
     )
-    session.add(prompt_row)
-    session.commit()
-    session.close()
-
-    # 11. Cache the response
-    if config.cache.enabled and llm_response and not llm_response.startswith("Gateway error"):
-        store_cached_response(model, masked_prompt, llm_response, tokens_used, cost_usd, provider_name)
-
-    # 12. Record rate limit usage
-    record_usage(current_user.username, tokens_used, getattr(current_user, 'department', None))
-
-    # 13. Audit log
-    log_audit(
-        user_id=db_user.id,
-        action="create_prompt",
-        details=f"model={model} provider={provider_name} pii={list(pii_mapping.keys())}",
-        masked_prompt=masked_prompt,
-        username=current_user.username,
-        tokens_used=tokens_used,
-        cost_usd=cost_usd,
-    )
-
-    return {
-        "masked_prompt": masked_prompt,
-        "llm_response": llm_response,
-        "model": model,
-        "provider": provider_name,
-        "tokens_used": tokens_used,
-        "cost_usd": cost_usd,
-        "cache_hit": False,
-        "latency_ms": latency_ms,
-    }
-
-
-# ─── Admin Prompt (no PII masking) ──────────────────────────────────────────
-
-@app.post("/admin/prompt")
-async def admin_prompt(
-    prompt_request: PromptRequest,
-    current_user: User = Depends(check_admin_role),
-):
-    start_time = time.time()
-    config = load_config()
-    model = prompt_request.model or config.routing.default_model
-    db_user = _ensure_db_user(current_user)
-
-    try:
-        messages = [LLMMessage(role="user", content=prompt_request.prompt)]
-        result = route_request(model=model, messages=messages, config=config)
-        llm_response = result.content
-        provider_name = result.provider
-    except RuntimeError as e:
-        llm_response = f"Gateway error: {e}"
-        provider_name = "error"
-
-    cost_info = estimate_cost(prompt_request.prompt, llm_response or "", model)
-    latency_ms = round((time.time() - start_time) * 1000)
-
-    session = get_session()
-    prompt_row = Prompt(
-        user_id=db_user.id,
-        prompt_text=prompt_request.prompt,
-        llm_response=llm_response,
-        model=model,
-        provider=provider_name,
-        tokens_used=cost_info["total_tokens"],
-        cost_usd=cost_info["total_cost_usd"],
-        latency_ms=latency_ms,
-        created_at=datetime.now(timezone.utc).isoformat(),
-    )
-    session.add(prompt_row)
-    session.commit()
-    session.close()
-
-    log_audit(
-        user_id=db_user.id, action="admin_prompt",
-        details=f"admin={current_user.username} model={model} provider={provider_name}",
-        username=current_user.username,
-        tokens_used=cost_info["total_tokens"],
-        cost_usd=cost_info["total_cost_usd"],
-    )
-
-    return {
-        "llm_response": llm_response,
-        "model": model,
-        "provider": provider_name,
-        "tokens_used": cost_info["total_tokens"],
-        "cost_usd": cost_info["total_cost_usd"],
-        "latency_ms": latency_ms,
-    }
 
 
 # ─── Policy CRUD ─────────────────────────────────────────────────────────────
 
+def _policy_dict(r: PolicyRule) -> dict:
+    return {"id": r.id, "effect": r.effect, "resource": r.resource, "action": r.action,
+            "target_role": r.target_role, "target_department": r.target_department,
+            "is_active": r.is_active is not False, "created_at": r.created_at}
+
+
+def _validate_policy(policy: PolicyRequest):
+    if policy.effect.lower() not in ("allow", "deny"):
+        raise HTTPException(status_code=400, detail="effect must be 'allow' or 'deny'")
+
+
 @app.get("/admin/policies")
-async def list_policies(current_user: User = Depends(check_admin_role)):
+def list_policies(current_user: User = Depends(check_admin_role)):
     session = get_session()
-    rules = session.exec(select(PolicyRule)).all()
-    session.close()
-    return [
-        {"id": r.id, "effect": r.effect, "resource": r.resource, "action": r.action,
-         "target_role": r.target_role, "target_department": r.target_department, "created_at": r.created_at}
-        for r in rules
-    ]
+    try:
+        return [_policy_dict(r) for r in session.exec(select(PolicyRule)).all()]
+    finally:
+        session.close()
 
 
 @app.post("/admin/policies")
-async def create_policy(policy: PolicyRequest, current_user: User = Depends(check_admin_role)):
+def create_policy(policy: PolicyRequest, current_user: User = Depends(check_admin_role)):
+    _validate_policy(policy)
     session = get_session()
-    pr = PolicyRule(
-        effect=policy.effect, resource=policy.resource, action=policy.action,
-        target_role=policy.target_role, target_department=policy.target_department,
-        created_at=datetime.now(timezone.utc).isoformat(),
-    )
-    session.add(pr)
-    session.commit()
-    session.refresh(pr)
-    session.close()
-    log_audit(action="create_policy", details=f"policy={pr.id} effect={pr.effect}", username=current_user.username)
-    return {"id": pr.id}
+    try:
+        pr = PolicyRule(**policy.model_dump(), created_at=_now())
+        pr.effect = pr.effect.lower()
+        session.add(pr)
+        session.commit()
+        session.refresh(pr)
+        out = _policy_dict(pr)
+    finally:
+        session.close()
+    log_audit(action="create_policy", details=f"policy={out['id']} effect={out['effect']}",
+              username=current_user.username, user_id=current_user.id)
+    return out
+
+
+@app.put("/admin/policies/{policy_id}")
+def update_policy(policy_id: int, policy: PolicyRequest, current_user: User = Depends(check_admin_role)):
+    _validate_policy(policy)
+    session = get_session()
+    try:
+        pr = session.get(PolicyRule, policy_id)
+        if not pr:
+            raise HTTPException(status_code=404, detail="policy not found")
+        for k, v in policy.model_dump().items():
+            setattr(pr, k, v)
+        pr.effect = pr.effect.lower()
+        session.add(pr)
+        session.commit()
+        session.refresh(pr)
+        out = _policy_dict(pr)
+    finally:
+        session.close()
+    log_audit(action="update_policy", details=f"policy={policy_id}", username=current_user.username,
+              user_id=current_user.id)
+    return out
 
 
 @app.delete("/admin/policies/{policy_id}")
-async def delete_policy(policy_id: int, current_user: User = Depends(check_admin_role)):
+def delete_policy(policy_id: int, current_user: User = Depends(check_admin_role)):
     session = get_session()
-    pr = session.get(PolicyRule, policy_id)
-    if not pr:
+    try:
+        pr = session.get(PolicyRule, policy_id)
+        if not pr:
+            raise HTTPException(status_code=404, detail="policy not found")
+        session.delete(pr)
+        session.commit()
+    finally:
         session.close()
-        raise HTTPException(status_code=404, detail="policy not found")
-    session.delete(pr)
-    session.commit()
-    session.close()
-    log_audit(action="delete_policy", details=f"deleted policy={policy_id}", username=current_user.username)
+    log_audit(action="delete_policy", details=f"policy={policy_id}", username=current_user.username,
+              user_id=current_user.id)
     return {"deleted": policy_id}
 
 
 # ─── Rate Limit CRUD ─────────────────────────────────────────────────────────
 
+def _limit_dict(r: RateLimit) -> dict:
+    return {"id": r.id, "scope": r.scope, "target": r.target, "window": r.window,
+            "max_tokens": r.max_tokens, "max_requests": r.max_requests,
+            "is_active": r.is_active is not False, "created_at": r.created_at}
+
+
+def _validate_limit(rl: RateLimitRequest):
+    if rl.scope not in ("user", "department", "key", "global"):
+        raise HTTPException(status_code=400, detail="scope must be user, department, key or global")
+    if rl.scope != "global" and not rl.target:
+        raise HTTPException(status_code=400, detail=f"target is required for scope '{rl.scope}'")
+    if rl.window not in ("minute", "hour", "day"):
+        raise HTTPException(status_code=400, detail="window must be minute, hour or day")
+    if not rl.max_tokens and not rl.max_requests:
+        raise HTTPException(status_code=400, detail="set max_tokens, max_requests, or both")
+
+
 @app.get("/admin/rate-limits")
-async def list_rate_limits(current_user: User = Depends(check_admin_role)):
+def list_rate_limits(current_user: User = Depends(check_admin_role)):
     session = get_session()
-    rules = session.exec(select(RateLimit)).all()
-    session.close()
-    return [
-        {"id": r.id, "scope": r.scope, "target": r.target, "window": r.window,
-         "max_tokens": r.max_tokens, "max_requests": r.max_requests, "created_at": r.created_at}
-        for r in rules
-    ]
+    try:
+        return [_limit_dict(r) for r in session.exec(select(RateLimit)).all()]
+    finally:
+        session.close()
 
 
 @app.post("/admin/rate-limits")
-async def create_rate_limit(rl: RateLimitRequest, current_user: User = Depends(check_admin_role)):
+def create_rate_limit(rl: RateLimitRequest, current_user: User = Depends(check_admin_role)):
+    _validate_limit(rl)
     session = get_session()
-    rule = RateLimit(
-        scope=rl.scope, target=rl.target, window=rl.window,
-        max_tokens=rl.max_tokens, max_requests=rl.max_requests,
-        created_at=datetime.now(timezone.utc).isoformat(),
-    )
-    session.add(rule)
-    session.commit()
-    session.refresh(rule)
-    session.close()
-    log_audit(action="create_rate_limit", details=f"scope={rl.scope} target={rl.target}", username=current_user.username)
-    return {"id": rule.id}
+    try:
+        rule = RateLimit(**rl.model_dump(), created_at=_now())
+        if rule.scope == "global":
+            rule.target = None
+        session.add(rule)
+        session.commit()
+        session.refresh(rule)
+        out = _limit_dict(rule)
+    finally:
+        session.close()
+    log_audit(action="create_rate_limit", details=f"limit={out['id']} scope={rl.scope} target={rl.target}",
+              username=current_user.username, user_id=current_user.id)
+    return out
+
+
+@app.put("/admin/rate-limits/{limit_id}")
+def update_rate_limit(limit_id: int, rl: RateLimitRequest, current_user: User = Depends(check_admin_role)):
+    _validate_limit(rl)
+    session = get_session()
+    try:
+        rule = session.get(RateLimit, limit_id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="rate limit not found")
+        for k, v in rl.model_dump().items():
+            setattr(rule, k, v)
+        if rule.scope == "global":
+            rule.target = None
+        session.add(rule)
+        session.commit()
+        session.refresh(rule)
+        out = _limit_dict(rule)
+    finally:
+        session.close()
+    log_audit(action="update_rate_limit", details=f"limit={limit_id}", username=current_user.username,
+              user_id=current_user.id)
+    return out
 
 
 @app.delete("/admin/rate-limits/{limit_id}")
-async def delete_rate_limit(limit_id: int, current_user: User = Depends(check_admin_role)):
+def delete_rate_limit(limit_id: int, current_user: User = Depends(check_admin_role)):
+    from database import RateLimitUsage
     session = get_session()
-    rule = session.get(RateLimit, limit_id)
-    if not rule:
+    try:
+        rule = session.get(RateLimit, limit_id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="rate limit not found")
+        for row in session.exec(select(RateLimitUsage).where(RateLimitUsage.rate_limit_id == limit_id)).all():
+            session.delete(row)
+        session.delete(rule)
+        session.commit()
+    finally:
         session.close()
-        raise HTTPException(status_code=404, detail="rate limit not found")
-    session.delete(rule)
-    session.commit()
-    session.close()
+    log_audit(action="delete_rate_limit", details=f"limit={limit_id}", username=current_user.username,
+              user_id=current_user.id)
     return {"deleted": limit_id}
 
 
 # ─── Guardrails CRUD ─────────────────────────────────────────────────────────
 
+def _guardrail_dict(g: Guardrail) -> dict:
+    return {"id": g.id, "name": g.name, "stage": g.stage, "check_type": g.check_type,
+            "config_json": g.config_json, "action": g.action, "target_model": g.target_model,
+            "target_department": g.target_department, "is_active": g.is_active, "created_at": g.created_at}
+
+
+def _validated_guardrail(gr: GuardrailRequest):
+    try:
+        validate_rule(gr.check_type, gr.config_json, gr.action, gr.stage)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/admin/guardrails")
-async def list_guardrails(current_user: User = Depends(check_admin_role)):
+def list_guardrails(current_user: User = Depends(check_admin_role)):
     session = get_session()
-    rules = session.exec(select(Guardrail)).all()
-    session.close()
-    return [
-        {"id": g.id, "name": g.name, "stage": g.stage, "check_type": g.check_type,
-         "config_json": g.config_json, "action": g.action, "target_model": g.target_model,
-         "target_department": g.target_department, "is_active": g.is_active, "created_at": g.created_at}
-        for g in rules
-    ]
+    try:
+        return [_guardrail_dict(g) for g in session.exec(select(Guardrail)).all()]
+    finally:
+        session.close()
+
+
+@app.get("/admin/guardrails/check-types")
+def guardrail_check_types(current_user: User = Depends(check_admin_role)):
+    return sorted(BUILTIN_CHECKS)
+
+
+@app.post("/admin/guardrails/test")
+def test_guardrail(req: GuardrailTestRequest, current_user: User = Depends(check_admin_role)):
+    try:
+        config = validate_rule(req.check_type, req.config_json, req.action, req.stage)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return test_rule(req.check_type, config, req.action, req.text)
 
 
 @app.post("/admin/guardrails")
-async def create_guardrail(gr: GuardrailRequest, current_user: User = Depends(check_admin_role)):
+def create_guardrail(gr: GuardrailRequest, current_user: User = Depends(check_admin_role)):
+    _validated_guardrail(gr)
     session = get_session()
-    rule = Guardrail(
-        name=gr.name, stage=gr.stage, check_type=gr.check_type,
-        config_json=gr.config_json, action=gr.action,
-        target_model=gr.target_model, target_department=gr.target_department,
-        is_active=True, created_at=datetime.now(timezone.utc).isoformat(),
-    )
-    session.add(rule)
-    session.commit()
-    session.refresh(rule)
-    session.close()
-    log_audit(action="create_guardrail", details=f"name={gr.name} stage={gr.stage}", username=current_user.username)
-    return {"id": rule.id}
+    try:
+        rule = Guardrail(**gr.model_dump(), created_at=_now())
+        rule.is_active = gr.is_active is not False
+        session.add(rule)
+        session.commit()
+        session.refresh(rule)
+        out = _guardrail_dict(rule)
+    finally:
+        session.close()
+    log_audit(action="create_guardrail", details=f"guardrail={out['id']} stage={gr.stage} action={gr.action}",
+              username=current_user.username, user_id=current_user.id)
+    return out
+
+
+@app.put("/admin/guardrails/{guardrail_id}")
+def update_guardrail(guardrail_id: int, gr: GuardrailRequest, current_user: User = Depends(check_admin_role)):
+    _validated_guardrail(gr)
+    session = get_session()
+    try:
+        rule = session.get(Guardrail, guardrail_id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="guardrail not found")
+        for k, v in gr.model_dump().items():
+            setattr(rule, k, v)
+        rule.is_active = gr.is_active is not False
+        session.add(rule)
+        session.commit()
+        session.refresh(rule)
+        out = _guardrail_dict(rule)
+    finally:
+        session.close()
+    log_audit(action="update_guardrail", details=f"guardrail={guardrail_id}", username=current_user.username,
+              user_id=current_user.id)
+    return out
 
 
 @app.delete("/admin/guardrails/{guardrail_id}")
-async def delete_guardrail(guardrail_id: int, current_user: User = Depends(check_admin_role)):
+def delete_guardrail(guardrail_id: int, current_user: User = Depends(check_admin_role)):
     session = get_session()
-    rule = session.get(Guardrail, guardrail_id)
-    if not rule:
+    try:
+        rule = session.get(Guardrail, guardrail_id)
+        if not rule:
+            raise HTTPException(status_code=404, detail="guardrail not found")
+        session.delete(rule)
+        session.commit()
+    finally:
         session.close()
-        raise HTTPException(status_code=404, detail="guardrail not found")
-    session.delete(rule)
-    session.commit()
-    session.close()
+    log_audit(action="delete_guardrail", details=f"guardrail={guardrail_id}", username=current_user.username,
+              user_id=current_user.id)
     return {"deleted": guardrail_id}
 
 
-# ─── Virtual Key Management CRUD ─────────────────────────────────────────────
+# ─── Provider keys (upstream credentials, stored encrypted) ──────────────────
 
-@app.get("/admin/keys")
-async def list_virtual_keys(current_user: User = Depends(check_admin_role)):
+@app.get("/admin/provider-keys")
+def list_provider_keys(current_user: User = Depends(check_admin_role)):
     from key_manager import list_virtual_keys
     return list_virtual_keys()
 
 
-@app.post("/admin/keys")
-async def create_virtual_key(req: VirtualKeyRequest, current_user: User = Depends(check_admin_role)):
+@app.post("/admin/provider-keys")
+def create_provider_key(req: ProviderKeyRequest, current_user: User = Depends(check_admin_role)):
     from key_manager import store_virtual_key
+    if req.provider not in load_config().providers:
+        raise HTTPException(status_code=400, detail=f"unknown provider '{req.provider}'")
     key_id = store_virtual_key(req.provider, req.key_name, req.api_key, current_user.username)
-    log_audit(action="create_virtual_key", details=f"provider={req.provider} name={req.key_name}", username=current_user.username)
+    log_audit(action="create_provider_key", details=f"provider={req.provider} name={req.key_name}",
+              username=current_user.username, user_id=current_user.id)
     return {"id": key_id}
 
 
-@app.delete("/admin/keys/{key_id}")
-async def revoke_key(key_id: int, current_user: User = Depends(check_admin_role)):
+@app.delete("/admin/provider-keys/{key_id}")
+def revoke_provider_key(key_id: int, current_user: User = Depends(check_admin_role)):
     from key_manager import revoke_virtual_key
-    success = revoke_virtual_key(key_id)
-    if not success:
+    if not revoke_virtual_key(key_id):
         raise HTTPException(status_code=404, detail="key not found")
-    log_audit(action="revoke_key", details=f"key_id={key_id}", username=current_user.username)
+    log_audit(action="revoke_provider_key", details=f"key_id={key_id}", username=current_user.username,
+              user_id=current_user.id)
     return {"revoked": key_id}
 
 
 # ─── Prompt Templates CRUD ───────────────────────────────────────────────────
 
 @app.get("/templates")
-async def list_templates(current_user: User = Depends(get_current_user)):
+def list_templates(current_user: User = Depends(get_current_user)):
     session = get_session()
-    templates = session.exec(select(PromptTemplate).where(PromptTemplate.is_active == True)).all()
-    session.close()
+    try:
+        templates = session.exec(select(PromptTemplate).where(PromptTemplate.is_active == True)).all()  # noqa: E712
+    finally:
+        session.close()
     return [
         {"id": t.id, "name": t.name, "version": t.version, "template_text": t.template_text,
          "model_hint": t.model_hint, "description": t.description, "created_by": t.created_by}
@@ -815,179 +781,136 @@ async def list_templates(current_user: User = Depends(get_current_user)):
 
 
 @app.post("/templates")
-async def create_template(req: TemplateRequest, current_user: User = Depends(check_admin_role)):
+def create_template(req: TemplateRequest, current_user: User = Depends(check_admin_role)):
     session = get_session()
-    t = PromptTemplate(
-        name=req.name, version=1, template_text=req.template_text,
-        model_hint=req.model_hint, description=req.description,
-        created_by=current_user.username, is_active=True,
-        created_at=datetime.now(timezone.utc).isoformat(),
-    )
-    session.add(t)
-    session.commit()
-    session.refresh(t)
-    session.close()
-    log_audit(action="create_template", details=f"name={req.name}", username=current_user.username)
-    return {"id": t.id, "name": t.name, "version": t.version}
+    try:
+        t = PromptTemplate(
+            name=req.name, version=1, template_text=req.template_text, model_hint=req.model_hint,
+            description=req.description, created_by=current_user.username, is_active=True, created_at=_now(),
+        )
+        session.add(t)
+        session.commit()
+        session.refresh(t)
+        out = {"id": t.id, "name": t.name, "version": t.version}
+    finally:
+        session.close()
+    log_audit(action="create_template", details=f"name={req.name}", username=current_user.username,
+              user_id=current_user.id)
+    return out
 
 
 @app.delete("/templates/{template_id}")
-async def delete_template(template_id: int, current_user: User = Depends(check_admin_role)):
+def delete_template(template_id: int, current_user: User = Depends(check_admin_role)):
     session = get_session()
-    t = session.get(PromptTemplate, template_id)
-    if not t:
+    try:
+        t = session.get(PromptTemplate, template_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="template not found")
+        t.is_active = False
+        session.add(t)
+        session.commit()
+    finally:
         session.close()
-        raise HTTPException(status_code=404, detail="template not found")
-    t.is_active = False
-    session.add(t)
-    session.commit()
-    session.close()
     return {"deactivated": template_id}
 
 
 @app.post("/templates/{template_id}/render")
-async def render_template(template_id: int, variables: dict, current_user: User = Depends(get_current_user)):
-    """Preview a template with variable substitution without sending to LLM."""
+def render_template(template_id: int, variables: dict, current_user: User = Depends(get_current_user)):
+    """Preview a template with variable substitution without sending it to a model."""
     session = get_session()
-    t = session.get(PromptTemplate, template_id)
-    if not t or not t.is_active:
+    try:
+        t = session.get(PromptTemplate, template_id)
+    finally:
         session.close()
+    if not t or not t.is_active:
         raise HTTPException(status_code=404, detail="template not found")
-    rendered = t.template_text
-    for key, val in variables.items():
-        rendered = rendered.replace("{{" + key + "}}", str(val))
-    session.close()
-    return {"rendered": rendered, "model_hint": t.model_hint}
+    return {"rendered": _render_template(template_id, variables), "model_hint": t.model_hint}
 
 
 # ─── Audit Logs ──────────────────────────────────────────────────────────────
 
 @app.get("/audit_logs")
-async def get_audit_logs(current_user: User = Depends(check_admin_role)):
+def get_audit_logs(limit: int = 200, offset: int = 0, current_user: User = Depends(check_admin_role)):
+    limit = max(1, min(limit, 1000))
     session = get_session()
-    rows = session.exec(select(AuditLog).order_by(text("id DESC"))).all()
-    session.close()
+    try:
+        rows = session.exec(select(AuditLog).order_by(text("id DESC")).offset(offset).limit(limit)).all()
+    finally:
+        session.close()
     return [
-        {"id": r.id, "user_id": r.user_id, "username": r.username,
-         "action": r.action, "masked_prompt": r.masked_prompt,
-         "tokens_used": r.tokens_used, "cost_usd": r.cost_usd,
+        {"id": r.id, "user_id": r.user_id, "username": r.username, "action": r.action,
+         "masked_prompt": r.masked_prompt, "tokens_used": r.tokens_used, "cost_usd": r.cost_usd,
          "details": r.details, "timestamp": r.timestamp}
         for r in rows
     ]
 
 
-# ─── Analytics Endpoints (for dashboard) ─────────────────────────────────────
+# ─── Analytics ───────────────────────────────────────────────────────────────
 
 @app.get("/analytics/summary")
-async def analytics_summary(current_user: User = Depends(check_admin_role)):
-    """Aggregate stats for the dashboard KPI cards."""
+def analytics_summary(current_user: User = Depends(check_admin_role)):
     session = get_session()
-    prompts = session.exec(select(Prompt)).all()
-    users = session.exec(select(DBUser)).all()
-    session.close()
-
+    try:
+        prompts = session.exec(select(Prompt)).all()
+        users = session.exec(select(DBUser)).all()
+    finally:
+        session.close()
+    ok = [p for p in prompts if (p.status or "ok") == "ok"]
     total_requests = len(prompts)
-    total_tokens = sum(p.tokens_used or 0 for p in prompts)
-    total_cost = sum(p.cost_usd or 0.0 for p in prompts)
-    cache_hits = sum(1 for p in prompts if p.cache_hit)
-    avg_latency = (
-        round(sum(p.latency_ms or 0 for p in prompts) / total_requests, 1)
-        if total_requests > 0 else 0
-    )
-
-    # Model breakdown
-    model_usage = {}
-    provider_usage = {}
-    for p in prompts:
+    cache_hits = sum(1 for p in ok if p.cache_hit)
+    model_usage: dict = {}
+    provider_usage: dict = {}
+    for p in ok:
         model_usage[p.model or "unknown"] = model_usage.get(p.model or "unknown", 0) + 1
         provider_usage[p.provider or "unknown"] = provider_usage.get(p.provider or "unknown", 0) + 1
-
     return {
         "total_requests": total_requests,
-        "total_tokens": total_tokens,
-        "total_cost_usd": round(total_cost, 6),
+        "successful_requests": len(ok),
+        "total_tokens": sum(p.tokens_used or 0 for p in ok),
+        "total_cost_usd": round(sum(p.cost_usd or 0.0 for p in ok), 6),
         "total_users": len(users),
-        "cache_hit_rate": round(cache_hits / total_requests * 100, 1) if total_requests > 0 else 0,
-        "avg_latency_ms": avg_latency,
+        "cache_hit_rate": round(cache_hits / len(ok) * 100, 1) if ok else 0,
+        "avg_latency_ms": round(sum(p.latency_ms or 0 for p in ok) / len(ok), 1) if ok else 0,
         "model_usage": model_usage,
         "provider_usage": provider_usage,
     }
 
 
 @app.get("/analytics/requests")
-async def analytics_requests(
-    limit: int = 50,
-    current_user: User = Depends(check_admin_role),
-):
-    """Paginated request log for the dashboard request explorer."""
+def analytics_requests(limit: int = 50, current_user: User = Depends(check_admin_role)):
+    limit = max(1, min(limit, 500))
     session = get_session()
-    prompts = session.exec(
-        select(Prompt).order_by(text("id DESC")).limit(limit)
-    ).all()
-
-    # Build user lookup
-    user_ids = {p.user_id for p in prompts if p.user_id}
-    users = {}
-    for uid in user_ids:
-        u = session.get(DBUser, uid)
-        if u:
-            users[uid] = u.username
-
-    session.close()
-
+    try:
+        prompts = session.exec(select(Prompt).order_by(text("id DESC")).limit(limit)).all()
+        names = {u.id: u.username for u in session.exec(select(DBUser)).all()}
+    finally:
+        session.close()
     return [
         {
-            "id": p.id,
-            "username": users.get(p.user_id, "unknown"),
-            "model": p.model,
-            "provider": p.provider,
-            "tokens_used": p.tokens_used,
-            "cost_usd": p.cost_usd,
-            "cache_hit": p.cache_hit,
-            "latency_ms": p.latency_ms,
-            "created_at": p.created_at,
-            "prompt_preview": (p.prompt_text or "")[:100],
-            "response_preview": (p.llm_response or "")[:200],
+            "id": p.id, "request_id": p.request_id, "username": names.get(p.user_id, "unknown"),
+            "model": p.model, "provider": p.provider, "status": p.status, "tokens_used": p.tokens_used,
+            "cost_usd": p.cost_usd, "cache_hit": p.cache_hit, "latency_ms": p.latency_ms,
+            "pii_count": p.pii_count, "created_at": p.created_at,
+            "prompt_preview": (p.prompt_text or "")[:100], "response_preview": (p.llm_response or "")[:200],
         }
         for p in prompts
     ]
 
 
 @app.get("/analytics/users")
-async def analytics_users(current_user: User = Depends(check_admin_role)):
-    """Per-user usage stats for user management."""
+def analytics_users(current_user: User = Depends(check_admin_role)):
     session = get_session()
-    users = session.exec(select(DBUser)).all()
-    prompts = session.exec(select(Prompt)).all()
-    session.close()
-
-    # Aggregate per user
-    user_stats = {}
-    for u in users:
-        role_name = "user"
-        if u.role_id:
-            s = get_session()
-            role = s.get(Role, u.role_id)
-            if role:
-                role_name = role.name
-            s.close()
-        user_stats[u.id] = {
-            "id": u.id,
-            "username": u.username,
-            "full_name": u.full_name,
-            "email": u.email,
-            "role": role_name,
-            "department": u.department,
-            "disabled": u.disabled,
-            "total_requests": 0,
-            "total_tokens": 0,
-            "total_cost_usd": 0.0,
-        }
-
+    try:
+        users = session.exec(select(DBUser)).all()
+        prompts = session.exec(select(Prompt)).all()
+        stats = {u.id: {**_user_dict(session, u), "total_requests": 0, "total_tokens": 0,
+                        "total_cost_usd": 0.0} for u in users}
+    finally:
+        session.close()
     for p in prompts:
-        if p.user_id in user_stats:
-            user_stats[p.user_id]["total_requests"] += 1
-            user_stats[p.user_id]["total_tokens"] += p.tokens_used or 0
-            user_stats[p.user_id]["total_cost_usd"] += p.cost_usd or 0.0
-
-    return list(user_stats.values())
+        if p.user_id in stats:
+            s = stats[p.user_id]
+            s["total_requests"] += 1
+            s["total_tokens"] += p.tokens_used or 0
+            s["total_cost_usd"] = round(s["total_cost_usd"] + (p.cost_usd or 0.0), 8)
+    return list(stats.values())

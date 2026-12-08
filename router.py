@@ -1,25 +1,37 @@
 """
-Core routing engine — resolves model → provider, handles retry with exponential
-backoff, automatic fallback to alternate providers, and circuit-breaker logic.
+Core routing engine — resolves model → provider, retries with exponential backoff, falls back
+to the configured equivalent models on other providers, and circuit-breaks failing providers.
 """
+import asyncio
 import logging
 import time
-from typing import List, Optional
+from dataclasses import dataclass, field
+from typing import AsyncIterator, List, Optional
 
-from providers import LLMMessage, LLMResponse, get_provider, all_providers
-from config import GatewayConfig, load_config
-
-# Import provider modules so they self-register
-import providers.openai_provider     # noqa: F401
-import providers.anthropic_provider  # noqa: F401
-import providers.google_provider     # noqa: F401
+import providers.anthropic_provider  # noqa: F401  (adapters self-register on import)
+import providers.demo_provider  # noqa: F401
+import providers.google_provider  # noqa: F401
+import providers.openai_provider  # noqa: F401
+from config import GatewayConfig, ProviderConfig
+from providers import CallOptions, LLMMessage, LLMResponse, StreamChunk, get_provider
 
 logger = logging.getLogger("ai_gateway.router")
 
+NON_RETRYABLE_STATUS = {400, 401, 403, 404, 422}
+
+
+class ModelNotFound(Exception):
+    pass
+
+
+class AllProvidersFailed(Exception):
+    def __init__(self, message: str, attempts: list):
+        super().__init__(message)
+        self.attempts = attempts
+
 
 class CircuitBreaker:
-    """Simple circuit breaker: after `threshold` consecutive failures,
-    the circuit opens for `recovery_seconds`."""
+    """After `threshold` consecutive failures a provider is skipped for `recovery_seconds`."""
 
     def __init__(self, threshold: int = 3, recovery_seconds: float = 60):
         self.threshold = threshold
@@ -31,8 +43,7 @@ class CircuitBreaker:
         until = self._open_until.get(provider_name, 0)
         if time.time() < until:
             return True
-        # Half-open: allow one attempt
-        if until > 0 and time.time() >= until:
+        if until > 0:  # half-open: allow one attempt
             self._open_until.pop(provider_name, None)
             self._failures[provider_name] = 0
         return False
@@ -46,108 +57,166 @@ class CircuitBreaker:
         self._failures[provider_name] = count
         if count >= self.threshold:
             self._open_until[provider_name] = time.time() + self.recovery_seconds
-            logger.warning(
-                f"Circuit OPEN for provider '{provider_name}' — "
-                f"{count} consecutive failures. "
-                f"Will retry in {self.recovery_seconds}s."
-            )
+            logger.warning(f"Circuit OPEN for provider '{provider_name}' after {count} failures")
+
+    def reset(self):
+        self._failures.clear()
+        self._open_until.clear()
 
 
-# Module-level circuit breaker (shared across requests)
-_circuit_breaker = CircuitBreaker()
+circuit_breaker = CircuitBreaker()
 
 
-def _resolve_provider_for_model(model: str, config: GatewayConfig) -> Optional[str]:
-    """Return the provider name that supports the given model, per config."""
-    for pname, pconf in config.providers.items():
-        if pconf.enabled and model in pconf.models:
-            return pname
+@dataclass
+class RouteResult:
+    response: LLMResponse
+    provider_name: str
+    fallback_from: Optional[str] = None
+    attempts: list = field(default_factory=list)
+
+
+def provider_api_key(pconf: ProviderConfig) -> Optional[str]:
+    """Key from the provider's env var, else an active stored provider key."""
+    if pconf.api_key:
+        return pconf.api_key
+    from key_manager import get_active_key
+    return get_active_key(pconf.name)
+
+
+def provider_available(pconf: ProviderConfig) -> bool:
+    return pconf.enabled and (not pconf.requires_key or bool(provider_api_key(pconf)))
+
+
+def _candidates(model: str, config: GatewayConfig) -> list[tuple[str, ProviderConfig]]:
+    primary = config.provider_for_model(model)
+    if primary is None:
+        raise ModelNotFound(f"Model '{model}' is not configured on this gateway")
+    out = [(model, primary)]
+    for alt in config.routing.fallbacks.get(model, []):
+        pconf = config.provider_for_model(alt)
+        if pconf is not None and pconf.name != primary.name:
+            out.append((alt, pconf))
+    return out
+
+
+def _error_label(e: Exception) -> str:
+    status = getattr(e, "status_code", None)
+    return f"{type(e).__name__}" + (f" (HTTP {status})" if status else "")
+
+
+def _opts(pconf: ProviderConfig, config: GatewayConfig, temperature, max_tokens) -> CallOptions:
+    return CallOptions(api_key=provider_api_key(pconf), base_url=pconf.resolved_base_url,
+                       temperature=temperature, max_tokens=max_tokens,
+                       timeout=config.routing.timeout_seconds)
+
+
+def _skip_reason(pconf: ProviderConfig) -> Optional[str]:
+    if circuit_breaker.is_open(pconf.name):
+        return "circuit open"
+    if get_provider(pconf.type) is None:
+        return f"unknown provider type '{pconf.type}'"
+    if pconf.requires_key and not provider_api_key(pconf):
+        return f"no API key ({pconf.api_key_env or 'stored key'} not set)"
     return None
 
 
-def route_request(
+async def route_request(
     model: str,
     messages: List[LLMMessage],
-    config: Optional[GatewayConfig] = None,
-) -> LLMResponse:
+    config: GatewayConfig,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+) -> RouteResult:
+    """Complete a request on the model's provider, falling back to mapped equivalents.
+
+    Raises ModelNotFound or AllProvidersFailed.
     """
-    Route a completion request through the gateway.
-
-    1. Resolve model → provider
-    2. Retry with exponential backoff on transient failures
-    3. Fall back to next provider in the fallback chain on hard failures
-    4. Circuit-break providers with repeated failures
-
-    Raises RuntimeError if all providers fail.
-    """
-    if config is None:
-        config = load_config()
-
-    # Determine primary provider for the requested model
-    primary = _resolve_provider_for_model(model, config)
-    if primary is None:
-        # Model not found in any configured provider — use first in fallback chain
-        primary = config.routing.fallback_chain[0] if config.routing.fallback_chain else None
-
-    # Build ordered attempt list: primary first, then fallback chain (deduplicated)
-    attempt_order: list[str] = []
-    if primary:
-        attempt_order.append(primary)
-    for fb in config.routing.fallback_chain:
-        if fb not in attempt_order:
-            attempt_order.append(fb)
-
-    last_error: Optional[Exception] = None
-
-    for provider_name in attempt_order:
-        if _circuit_breaker.is_open(provider_name):
-            logger.info(f"Skipping provider '{provider_name}' — circuit is open")
+    attempts: list = []
+    for use_model, pconf in _candidates(model, config):
+        reason = _skip_reason(pconf)
+        if reason:
+            attempts.append({"provider": pconf.name, "model": use_model, "ok": False, "skipped": reason})
             continue
-
-        provider = get_provider(provider_name)
-        if provider is None:
-            logger.warning(f"Provider '{provider_name}' not registered, skipping")
-            continue
-
-        pconf = config.providers.get(provider_name)
-        if not pconf or not pconf.api_key:
-            logger.info(f"No API key for provider '{provider_name}', skipping")
-            continue
-
-        # Determine which model to use for this provider
-        # If original model isn't supported by this fallback provider, use its first model
-        use_model = model
-        if use_model not in (pconf.models or []):
-            use_model = pconf.models[0] if pconf.models else model
-
-        # Retry with exponential backoff
-        for attempt in range(1, config.routing.retry.max_attempts + 1):
+        adapter = get_provider(pconf.type)
+        opts = _opts(pconf, config, temperature, max_tokens)
+        max_attempts = max(1, config.routing.retry.max_attempts)
+        for attempt in range(1, max_attempts + 1):
+            started = time.perf_counter()
             try:
-                logger.info(
-                    f"Attempt {attempt}/{config.routing.retry.max_attempts} "
-                    f"→ provider='{provider_name}', model='{use_model}'"
-                )
-                response = provider.complete(
-                    model=use_model,
-                    messages=messages,
-                    api_key=pconf.api_key,
-                )
-                _circuit_breaker.record_success(provider_name)
-                return response
-
+                response = await adapter.complete(use_model, messages, opts)
+                attempts.append({"provider": pconf.name, "model": use_model, "ok": True,
+                                 "ms": round((time.perf_counter() - started) * 1000)})
+                circuit_breaker.record_success(pconf.name)
+                return RouteResult(response=response, provider_name=pconf.name,
+                                   fallback_from=model if use_model != model else None, attempts=attempts)
             except Exception as e:
-                last_error = e
-                logger.warning(
-                    f"Attempt {attempt} failed for '{provider_name}': {e}"
-                )
-                if attempt < config.routing.retry.max_attempts:
-                    sleep_time = config.routing.retry.backoff_base_seconds * (2 ** (attempt - 1))
-                    time.sleep(sleep_time)
+                attempts.append({"provider": pconf.name, "model": use_model, "ok": False,
+                                 "error": _error_label(e), "ms": round((time.perf_counter() - started) * 1000)})
+                logger.warning(f"Attempt {attempt} failed for '{pconf.name}': {_error_label(e)}")
+                if getattr(e, "status_code", None) in NON_RETRYABLE_STATUS:
+                    break
+                if attempt < max_attempts:
+                    await asyncio.sleep(config.routing.retry.backoff_base_seconds * (2 ** (attempt - 1)))
+        circuit_breaker.record_failure(pconf.name)
+    raise AllProvidersFailed(_failure_message(model, attempts), attempts)
 
-        # All retries exhausted for this provider
-        _circuit_breaker.record_failure(provider_name)
-        logger.error(f"All retries exhausted for provider '{provider_name}'")
 
-    raise RuntimeError(
-        f"All providers failed. Last error: {last_error}"
-    )
+def _failure_message(model: str, attempts: list) -> str:
+    if attempts and all(a.get("skipped") for a in attempts):
+        reasons = "; ".join(f"{a['provider']}: {a['skipped']}" for a in attempts)
+        return f"No provider could serve '{model}' ({reasons})"
+    return f"All providers failed for '{model}'"
+
+
+@dataclass
+class StreamRoute:
+    """A started stream: provider/model chosen, first chunk already received."""
+    provider_name: str
+    model: str
+    fallback_from: Optional[str]
+    attempts: list
+    chunks: AsyncIterator[StreamChunk]
+
+
+async def route_stream(
+    model: str,
+    messages: List[LLMMessage],
+    config: GatewayConfig,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+) -> StreamRoute:
+    """Start a streamed completion. Fallback happens only until the first chunk arrives;
+    after that, an error ends the stream."""
+    attempts: list = []
+    for use_model, pconf in _candidates(model, config):
+        reason = _skip_reason(pconf)
+        if reason:
+            attempts.append({"provider": pconf.name, "model": use_model, "ok": False, "skipped": reason})
+            continue
+        adapter = get_provider(pconf.type)
+        opts = _opts(pconf, config, temperature, max_tokens)
+        started = time.perf_counter()
+        iterator = adapter.stream(use_model, messages, opts).__aiter__()
+        try:
+            first = await iterator.__anext__()
+        except StopAsyncIteration:
+            first = None
+        except Exception as e:
+            attempts.append({"provider": pconf.name, "model": use_model, "ok": False,
+                             "error": _error_label(e), "ms": round((time.perf_counter() - started) * 1000)})
+            circuit_breaker.record_failure(pconf.name)
+            continue
+        attempts.append({"provider": pconf.name, "model": use_model, "ok": True,
+                         "ms": round((time.perf_counter() - started) * 1000)})
+        circuit_breaker.record_success(pconf.name)
+
+        async def chained(first=first, iterator=iterator):
+            if first is not None:
+                yield first
+            async for chunk in iterator:
+                yield chunk
+
+        return StreamRoute(provider_name=pconf.name, model=use_model,
+                           fallback_from=model if use_model != model else None,
+                           attempts=attempts, chunks=chained())
+    raise AllProvidersFailed(_failure_message(model, attempts), attempts)

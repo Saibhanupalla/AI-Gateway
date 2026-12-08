@@ -1,82 +1,34 @@
 """
-Centralized token counting and cost estimation for all LLM providers.
+Token counting and cost calculation.
 
-All pricing logic lives here — no other file should define its own cost tables.
-Rates are approximate and should be updated as providers change pricing.
+Provider-reported usage is preferred; `count_tokens` is only an estimate for providers that
+don't report usage. Prices come from the `pricing` table in gateway_config.yaml (USD per 1M
+tokens). A model without a price gets cost = None rather than a guess.
 """
-import tiktoken
+from typing import Dict, Optional
+
+from config import Price
 
 
-# Pricing per 1K tokens as of early 2026 (approximate)
-PRICING = {
-    # OpenAI
-    "gpt-3.5-turbo":    {"input": 0.0005,  "output": 0.0015},
-    "gpt-4":            {"input": 0.03,     "output": 0.06},
-    "gpt-4-turbo":      {"input": 0.01,     "output": 0.03},
-    "gpt-4o":           {"input": 0.005,    "output": 0.015},
-    "gpt-4o-mini":      {"input": 0.00015,  "output": 0.0006},
-    # Anthropic (approximate per-1K rates)
-    "claude-sonnet-4":  {"input": 0.003,    "output": 0.015},
-    "claude-haiku-4":   {"input": 0.0008,   "output": 0.004},
-    # Google (approximate per-1K rates)
-    "gemini-2.0-flash": {"input": 0.0001,   "output": 0.0004},
-    "gemini-2.5-pro":   {"input": 0.00125,  "output": 0.01},
-}
-
-DEFAULT_MODEL = "gpt-4o-mini"
-
-
-def count_tokens(text: str, model: str = DEFAULT_MODEL) -> int:
-    """Count exact tokens using tiktoken. Falls back to cl100k_base for unknown models."""
+def count_tokens(text: str, model: str = "gpt-4o-mini") -> int:
+    """Estimate tokens with tiktoken, or ~4 characters per token if tiktoken is unavailable."""
+    if not text:
+        return 0
     try:
-        encoding = tiktoken.encoding_for_model(model)
-    except KeyError:
-        # For non-OpenAI models, use cl100k_base as a reasonable approximation
-        encoding = tiktoken.get_encoding("cl100k_base")
-    return len(encoding.encode(text))
+        import tiktoken
+        try:
+            encoding = tiktoken.encoding_for_model(model)
+        except KeyError:
+            encoding = tiktoken.get_encoding("cl100k_base")
+        return len(encoding.encode(text))
+    except Exception:
+        return max(1, len(text) // 4)
 
 
-def estimate_cost(
-    input_text: str,
-    output_text: str = "",
-    model: str = DEFAULT_MODEL,
-) -> dict:
-    """
-    Estimate token counts and cost for a prompt/response pair.
-
-    Returns:
-        {
-            "model": str,
-            "input_tokens": int,
-            "output_tokens": int,
-            "total_tokens": int,
-            "input_cost_usd": float,
-            "output_cost_usd": float,
-            "total_cost_usd": float,
-        }
-    """
-    input_tokens = count_tokens(input_text, model)
-    output_tokens = count_tokens(output_text, model) if output_text else 0
-    total_tokens = input_tokens + output_tokens
-
-    rates = PRICING.get(model, PRICING[DEFAULT_MODEL])
-    input_cost = (input_tokens / 1000) * rates["input"]
-    output_cost = (output_tokens / 1000) * rates["output"]
-    total_cost = input_cost + output_cost
-
-    return {
-        "model": model,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens,
-        "input_cost_usd": round(input_cost, 8),
-        "output_cost_usd": round(output_cost, 8),
-        "total_cost_usd": round(total_cost, 8),
-    }
-
-
-# Quick test
-if __name__ == "__main__":
-    sample = "You miss 100% of the shots you don't take. — Wayne Gretzky"
-    result = estimate_cost(sample, "That's a great quote!", model="gpt-4o")
-    print(result)
+def compute_cost(model: str, input_tokens: int, output_tokens: int,
+                 pricing: Dict[str, Price]) -> Optional[float]:
+    price = pricing.get(model)
+    if price is None:
+        return None
+    cost = (input_tokens * price.input_per_1m + output_tokens * price.output_per_1m) / 1_000_000
+    return round(cost, 8)

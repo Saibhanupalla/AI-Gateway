@@ -1,68 +1,53 @@
 """
-API Key Management — Virtual Keys with at-rest encryption.
+Upstream provider keys stored in the database, encrypted at rest with Fernet.
 
-Stores provider API keys in the database encrypted with Fernet symmetric encryption.
-Admins can add, rotate, and revoke keys per provider.
+The router uses a stored key only when the provider's environment variable is unset.
+Encryption uses ENCRYPTION_KEY if set, otherwise a key derived from JWT_SECRET_KEY; keys are
+never stored in plaintext. Generate a dedicated key with:
+    python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 """
-import os
+import base64
+import hashlib
 import logging
-from typing import Optional, List
-from cryptography.fernet import Fernet
-from sqlmodel import select
-from database import get_session, VirtualKey
-from dotenv import load_dotenv
+import os
+from datetime import datetime, timezone
+from typing import List, Optional
 
-load_dotenv()
+from cryptography.fernet import Fernet, InvalidToken
+from sqlmodel import select
+
+from config import settings
+from database import VirtualKey, get_session
+
 logger = logging.getLogger("ai_gateway.key_manager")
 
-# Encryption key for at-rest key storage. Generate one with:
-#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# Store in .env as ENCRYPTION_KEY
-_ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
 
-
-def _get_fernet() -> Optional[Fernet]:
-    if not _ENCRYPTION_KEY:
-        logger.warning("ENCRYPTION_KEY not set — virtual keys will be stored in plaintext")
-        return None
-    return Fernet(_ENCRYPTION_KEY.encode())
+def _get_fernet() -> Fernet:
+    explicit = os.getenv("ENCRYPTION_KEY", "").strip()
+    if explicit:
+        return Fernet(explicit.encode())
+    derived = hashlib.sha256(("ai-gateway-provider-keys:" + settings.jwt_secret_key).encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(derived))
 
 
 def encrypt_key(plaintext: str) -> str:
-    f = _get_fernet()
-    if f:
-        return f.encrypt(plaintext.encode()).decode()
-    return plaintext
+    return _get_fernet().encrypt(plaintext.encode()).decode()
 
 
-def decrypt_key(ciphertext: str) -> str:
-    f = _get_fernet()
-    if f:
-        try:
-            return f.decrypt(ciphertext.encode()).decode()
-        except Exception:
-            logger.error("Failed to decrypt key — returning raw value")
-            return ciphertext
-    return ciphertext
+def decrypt_key(ciphertext: str) -> Optional[str]:
+    try:
+        return _get_fernet().decrypt(ciphertext.encode()).decode()
+    except (InvalidToken, ValueError):
+        logger.error("A stored provider key could not be decrypted (encryption key changed?)")
+        return None
 
 
-def store_virtual_key(
-    provider: str,
-    key_name: str,
-    api_key: str,
-    created_by: str,
-) -> int:
-    """Store an encrypted API key. Returns the VirtualKey ID."""
+def store_virtual_key(provider: str, key_name: str, api_key: str, created_by: str) -> int:
     session = get_session()
     try:
-        from datetime import datetime, timezone
         vk = VirtualKey(
-            provider=provider,
-            key_name=key_name,
-            encrypted_key=encrypt_key(api_key),
-            is_active=True,
-            created_by=created_by,
-            created_at=datetime.now(timezone.utc).isoformat(),
+            provider=provider, key_name=key_name, encrypted_key=encrypt_key(api_key),
+            is_active=True, created_by=created_by, created_at=datetime.now(timezone.utc).isoformat(),
         )
         session.add(vk)
         session.commit()
@@ -73,72 +58,54 @@ def store_virtual_key(
 
 
 def get_active_key(provider: str) -> Optional[str]:
-    """Retrieve the active (decrypted) API key for a provider."""
+    """Most recent active, decryptable stored key for a provider."""
     session = get_session()
     try:
-        vk = session.exec(
-            select(VirtualKey).where(
-                VirtualKey.provider == provider,
-                VirtualKey.is_active == True,
-            )
-        ).first()
-        if vk:
-            return decrypt_key(vk.encrypted_key)
-        return None
+        rows = session.exec(
+            select(VirtualKey).where(VirtualKey.provider == provider, VirtualKey.is_active == True)  # noqa: E712
+            .order_by(VirtualKey.id.desc())
+        ).all()
     finally:
         session.close()
+    for vk in rows:
+        key = decrypt_key(vk.encrypted_key)
+        if key:
+            return key
+    return None
 
 
 def list_virtual_keys(provider: Optional[str] = None) -> List[dict]:
-    """List all virtual keys (without exposing the actual key)."""
+    """List stored provider keys, exposing only the last 4 characters."""
     session = get_session()
     try:
         query = select(VirtualKey)
         if provider:
             query = query.where(VirtualKey.provider == provider)
         keys = session.exec(query).all()
-        return [
-            {
-                "id": k.id,
-                "provider": k.provider,
-                "key_name": k.key_name,
-                "is_active": k.is_active,
-                "created_by": k.created_by,
-                "created_at": k.created_at,
-                # Never expose the actual key
-                "key_preview": decrypt_key(k.encrypted_key)[:8] + "…" if k.encrypted_key else None,
-            }
-            for k in keys
-        ]
     finally:
         session.close()
+    out = []
+    for k in keys:
+        plain = decrypt_key(k.encrypted_key) if k.encrypted_key else None
+        out.append({
+            "id": k.id,
+            "provider": k.provider,
+            "key_name": k.key_name,
+            "is_active": k.is_active,
+            "created_by": k.created_by,
+            "created_at": k.created_at,
+            "key_preview": f"…{plain[-4:]}" if plain else None,
+        })
+    return out
 
 
 def revoke_virtual_key(key_id: int) -> bool:
-    """Deactivate a virtual key."""
     session = get_session()
     try:
         vk = session.get(VirtualKey, key_id)
         if not vk:
             return False
         vk.is_active = False
-        session.add(vk)
-        session.commit()
-        return True
-    finally:
-        session.close()
-
-
-def rotate_virtual_key(key_id: int, new_api_key: str) -> bool:
-    """Replace the API key for an existing virtual key entry."""
-    session = get_session()
-    try:
-        vk = session.get(VirtualKey, key_id)
-        if not vk:
-            return False
-        vk.encrypted_key = encrypt_key(new_api_key)
-        from datetime import datetime, timezone
-        vk.created_at = datetime.now(timezone.utc).isoformat()  # track rotation time
         session.add(vk)
         session.commit()
         return True
