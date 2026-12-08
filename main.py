@@ -94,6 +94,10 @@ init_db()
 if settings.demo_mode:
     from demo import seed_demo
     seed_demo()
+else:
+    for _name, _password in (("admin", "admin123"), ("user", "user123")):
+        if authenticate_user(_name, _password):
+            logger.warning(f"Account '{_name}' still uses the v1 default password; change it or disable the account")
 
 
 # ─── Errors ──────────────────────────────────────────────────────────────────
