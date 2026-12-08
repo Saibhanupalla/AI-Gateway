@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-08 — V2 M2: developer API
+
+### Added
+- **`POST /v1/chat/completions`**, OpenAI-compatible: `messages` (system/developer/user/assistant,
+  string or text parts), `model`, `temperature`, `max_tokens`/`max_completion_tokens`, `stream`,
+  `stream_options.include_usage`. The full pipeline runs on every message, including system prompts
+  and assistant history (which may contain restored PII from earlier turns).
+- **Streaming** as SSE in OpenAI chunk format ending with `data: [DONE]`. PII placeholders are
+  restored on the fly; a placeholder split across chunks is held back until complete. Routing
+  failures before the first token still return a 502 JSON error; a failure mid-stream sends an
+  `error` event and is stored with `status=error`. When output guardrails are active the response
+  is buffered and checked before anything is sent, because streamed text cannot be withdrawn.
+  The final chunk carries a `gateway` object (request id, provider, fallback, entity counts, cost,
+  trace) for the playground.
+- **`GET /v1/models`** lists configured models with `owned_by`, `available` (key present),
+  `default` and price; filtered by the key's allowed models.
+- **Per-app API keys** (`gk_live_…`): `POST /keys` returns the key once; only a SHA-256 hash, a
+  display prefix and the last 4 characters are stored. Optional allowed models, rate limit
+  (a `key`-scoped limit) and expiry; `DELETE /keys/{id}` revokes (then 401). `GET /keys` shows
+  per-key usage (requests, tokens, cost) and last use; admins can list all keys. Keys are accepted as
+  `Authorization: Bearer gk_…` on `/v1/*` and `/prompt` and act as their owner (disabled owner → 401).
+- **Response headers** `X-Gateway-Request-Id`, `X-Gateway-Cache`, `X-Gateway-Masked`,
+  `X-Gateway-Cost-USD` (non-streamed), exposed via CORS.
+- README: "Use it from your code" (openai SDK, curl) and a free local setup with Ollama.
+
+### Verification
+- `pytest`: 81 tests. New: the official `openai` SDK (`base_url` → the app) streamed and
+  non-streamed, PII restoration across split chunks, stream cache hits, 502 before streaming,
+  buffered output guardrails, `/v1/models`, key create → use → revoke → 401, hashed at rest, allowed
+  models, key rate limit, expiry, per-key cache scope, ownership; the OpenAI/OpenAI-compatible
+  adapter against a local fake upstream (usage parsing, stream chunks, keyless servers).
+- Live on port 8100 with the `openai` SDK over HTTP: `demo/echo` streamed 58 chunks, first after
+  44 ms, last after 954 ms (incremental, not buffered).
+
 ## 2026-12-08 — V2 M1: safe and correct
 
 ### Security

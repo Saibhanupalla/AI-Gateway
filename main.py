@@ -46,6 +46,8 @@ from database import (
 )
 from database import User as DBUser
 from guardrails import BUILTIN_CHECKS, test_rule, validate_rule
+from openai_api import get_caller
+from openai_api import router as openai_router
 from pipeline import Caller, ChatRequest, GatewayError, complete, prepare
 from providers import LLMMessage
 from rate_limiter import get_limit_status
@@ -89,6 +91,8 @@ app.add_middleware(
     expose_headers=["X-Gateway-Request-Id", "X-Gateway-Cache", "X-Gateway-Masked", "X-Gateway-Cost-USD",
                     "Retry-After"],
 )
+
+app.include_router(openai_router)
 
 init_db()
 if settings.demo_mode:
@@ -440,7 +444,7 @@ def _render_template(template_id: int, variables: Optional[dict]) -> str:
 
 
 @app.post("/prompt")
-async def create_prompt(prompt_request: PromptRequest, current_user: User = Depends(get_current_user)):
+async def create_prompt(prompt_request: PromptRequest, caller: Caller = Depends(get_caller)):
     prompt_text = prompt_request.prompt
     if prompt_request.template_id:
         prompt_text = _render_template(prompt_request.template_id, prompt_request.template_vars)
@@ -450,7 +454,7 @@ async def create_prompt(prompt_request: PromptRequest, current_user: User = Depe
     messages.append(LLMMessage("user", prompt_text))
 
     ctx = await prepare(
-        Caller(user=current_user),
+        caller,
         ChatRequest(messages=messages, model=prompt_request.model, temperature=prompt_request.temperature,
                     max_tokens=prompt_request.max_tokens, source="prompt"),
     )

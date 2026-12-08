@@ -137,6 +137,24 @@ class VirtualKey(SQLModel, table=True):
     created_at: Optional[str] = None
 
 
+# ─── Gateway API keys (issued to apps) ───────────────────────────────────────
+
+class ApiKey(SQLModel, table=True):
+    """A `gk_live_…` key an application uses to call the gateway. Only a SHA-256 hash is stored."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str
+    key_hash: str = Field(index=True, unique=True)
+    prefix: str  # e.g. "gk_live_Ab3d", safe to display
+    last4: str
+    user_id: int = Field(foreign_key="user.id", index=True)
+    allowed_models: Optional[str] = None  # JSON list; null = any model
+    rate_limit_id: Optional[int] = None
+    expires_at: Optional[str] = None
+    revoked_at: Optional[str] = None
+    last_used_at: Optional[str] = None
+    created_at: Optional[str] = None
+
+
 # ─── Guardrails ──────────────────────────────────────────────────────────────
 
 class Guardrail(SQLModel, table=True):
