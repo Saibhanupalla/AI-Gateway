@@ -13,7 +13,7 @@ import { useApi } from "@/lib/hooks";
 import type { Overview } from "@/lib/types";
 
 type Range = "24h" | "7d" | "30d";
-const RANGE_TEXT: Record<Range, string> = { "24h": "Hourly spend · 24 hours", "7d": "Daily spend · 7 days", "30d": "Daily spend · 30 days" };
+const RANGE_TEXT: Record<Range, string> = { "24h": "Hourly · 24 hours", "7d": "Daily · 7 days", "30d": "Daily · 30 days" };
 
 function HeroNumber({ value }: { value: number }) {
   const precise = value > 0 && value < 0.01;
@@ -80,7 +80,9 @@ export default function OverviewPage() {
             </div>
             <div className="chart">
               <div className="chart-head">
-                <h2 className="panel-title">{RANGE_TEXT[range]}</h2>
+                <h2 className="panel-title">
+                  {RANGE_TEXT[range].replace(" ·", data && !data.series.some((p) => p.cost_usd > 0) ? " requests ·" : " spend ·")}
+                </h2>
                 <Segmented label="Time range" value={range} onChange={setRange}
                   options={[{ value: "24h", label: "24h" }, { value: "7d", label: "7d" }, { value: "30d", label: "30d" }]} />
               </div>

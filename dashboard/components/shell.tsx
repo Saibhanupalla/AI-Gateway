@@ -165,7 +165,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <BrandMark />
               <span className="brand-name">Gateway</span>
             </Link>
-            <button type="button" className="btn btn-sm btn-icon" onClick={() => setDrawer(true)} aria-label="Open menu" aria-expanded={drawer}>
+            <button type="button" className="btn btn-icon btn-touch" onClick={() => setDrawer(true)} aria-label="Open menu" aria-expanded={drawer}>
               <Menu aria-hidden />
             </button>
           </header>

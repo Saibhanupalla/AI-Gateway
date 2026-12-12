@@ -6,15 +6,12 @@ import { FormEvent, Suspense, useEffect, useState } from "react";
 import { BrandMark } from "@/components/session";
 import { Field } from "@/components/ui";
 import { api, ApiError, getToken, login } from "@/lib/api";
-
-function safeNext(next: string | null) {
-  return next && next.startsWith("/") && !next.startsWith("//") ? next : "/overview";
-}
+import { safeNext } from "@/lib/redirect";
 
 function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const next = safeNext(params.get("next"));
+  const next = safeNext(params.get("next"), typeof window === "undefined" ? "http://localhost" : window.location.origin);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);

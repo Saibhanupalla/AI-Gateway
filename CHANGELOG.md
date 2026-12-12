@@ -46,6 +46,11 @@ All notable changes to this project are documented here. The format is based on
 - `/setup` stays closed while any admin account exists, even if every admin is disabled.
 - The login throttle drops idle usernames instead of keeping an entry per name tried.
 
+### Security
+- The login page's `next` redirect only accepts same-origin paths. It resolves the value and compares
+  origins, so `/\host` and `//host` can't bounce users to another site. Covered by `npm test`
+  (Node's built-in test runner).
+
 ### Removed
 - Recharts, the create-next-app leftovers (template README, `public/*.svg`, `page.module.css`) and
   the old admin-only `/analytics/requests` list (replaced by the paginated endpoint).
