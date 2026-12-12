@@ -112,9 +112,8 @@ def admin_exists() -> bool:
         role = session.exec(select(Role).where(Role.name == "admin")).first()
         if not role:
             return False
-        return session.exec(
-            select(DBUser).where(DBUser.role_id == role.id, DBUser.disabled == False)  # noqa: E712
-        ).first() is not None
+        # Disabled admins count too, so disabling every admin can't reopen unauthenticated /setup.
+        return session.exec(select(DBUser).where(DBUser.role_id == role.id)).first() is not None
     finally:
         session.close()
 
@@ -131,9 +130,13 @@ class LoginThrottle:
         self._lock = threading.Lock()
 
     def _prune(self, key, now):
-        q = self._failures[key]
+        q = self._failures.get(key)
+        if q is None:
+            return deque()
         while q and now - q[0] > self.window_seconds:
             q.popleft()
+        if not q:
+            del self._failures[key]
         return q
 
     def retry_after(self, username: str, ip: str) -> int:

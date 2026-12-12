@@ -1,0 +1,309 @@
+"use client";
+
+import { Code2, Eraser, Send, Square } from "lucide-react";
+import Link from "next/link";
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { Masked } from "@/components/masked";
+import { useSession } from "@/components/session";
+import { PageHead } from "@/components/shell";
+import { Timeline } from "@/components/trace";
+import { CodeBlock, Dialog, Field, Segmented } from "@/components/ui";
+import { apiBase, ApiError, GatewayMeta, streamChat } from "@/lib/api";
+import { ENTITY_LABEL, money, ms, num } from "@/lib/format";
+import { useApi } from "@/lib/hooks";
+import type { ApiKeyRow, Model } from "@/lib/types";
+
+interface Turn {
+  role: "user" | "assistant" | "error";
+  content: string;
+  meta?: GatewayMeta | null;
+  usage?: { prompt_tokens: number; completion_tokens: number } | null;
+  model?: string;
+}
+
+const SUGGESTIONS = [
+  { label: "Mask personal data", text: "Draft a short reply to Jane Cooper (jane.cooper@acme.io, +1 415 555 0134) confirming her refund." },
+  { label: "Summarise", text: "Summarise in two sentences why an LLM gateway is useful for a team." },
+  { label: "Card number", text: "My card 4111 1111 1111 1111 was charged twice. Which details should I send support?" },
+];
+
+function snippet(lang: string, base: string, model: string, prompt: string, key?: ApiKeyRow) {
+  const p = JSON.stringify(prompt || "Hello!");
+  const note = key ? `${key.name}, ${key.prefix}…${key.last4}` : "your gateway key";
+  if (lang === "curl") {
+    return `# AI_GATEWAY_KEY = ${note}
+curl ${base}/v1/chat/completions \\
+  -H "Authorization: Bearer $AI_GATEWAY_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '${JSON.stringify({ model, messages: [{ role: "user", content: prompt || "Hello!" }] }).replace(/'/g, "'\\''")}'`;
+  }
+  if (lang === "python") {
+    return `import os
+from openai import OpenAI
+
+client = OpenAI(base_url="${base}/v1", api_key=os.environ["AI_GATEWAY_KEY"])  # ${note}
+reply = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": ${p}}],
+)
+print(reply.choices[0].message.content)`;
+  }
+  return `import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "${base}/v1", apiKey: process.env.AI_GATEWAY_KEY }); // ${note}
+const reply = await client.chat.completions.create({
+  model: "${model}",
+  messages: [{ role: "user", content: ${p} }],
+});
+console.log(reply.choices[0].message.content);`;
+}
+
+function servedModel(meta: GatewayMeta, requested?: string): string {
+  const model = meta.trace.find((s) => s.stage === "provider")?.detail?.model;
+  return typeof model === "string" ? model : requested ?? meta.requested_model;
+}
+
+function explain(err: ApiError): string {
+  if (err.status === 429) return `${err.message}${err.retryAfter ? ` Try again in ${err.retryAfter} s.` : ""}`;
+  if (err.status === 422) return `Blocked by a guardrail before reaching the model. ${err.message}`;
+  if (err.status === 403) return `Not allowed: ${err.message}`;
+  if (err.status === 502) return `The model provider failed. ${err.message}`;
+  if (err.status === 503) return `PII masking is unavailable, so nothing was sent. ${err.message}`;
+  return err.message;
+}
+
+export default function PlaygroundPage() {
+  const { bumpUsage } = useSession();
+  const { data: models } = useApi<{ data: Model[] }>("/v1/models");
+  const [model, setModel] = useState("");
+  const [system, setSystem] = useState("");
+  const [temperature, setTemperature] = useState(0.7);
+  const [maxTokens, setMaxTokens] = useState(400);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [codeOpen, setCodeOpen] = useState(false);
+  const [lang, setLang] = useState<"curl" | "python" | "js">("python");
+  const [base, setBase] = useState("");
+  const abort = useRef<AbortController | null>(null);
+  const log = useRef<HTMLDivElement>(null);
+
+  const { data: keys } = useApi<ApiKeyRow[]>(codeOpen ? "/keys" : null);
+  const [keyId, setKeyId] = useState("");
+  const list = [...(models?.data ?? [])].sort((a, b) => Number(b.available) - Number(a.available));
+  const activeKeys = (keys ?? []).filter((k) => k.status === "active" && (!k.allowed_models || !chosen || k.allowed_models.includes(chosen)));
+  const selectedKey = activeKeys.find((k) => String(k.id) === keyId) ?? activeKeys[0];
+  const chosen = model || list.find((m) => m.default && m.available)?.id || list.find((m) => m.available)?.id || "";
+  const chosenModel = list.find((m) => m.id === chosen);
+
+  useEffect(() => {
+    apiBase().then(setBase);
+  }, []);
+
+  useEffect(() => {
+    log.current?.scrollTo({ top: log.current.scrollHeight });
+  }, [turns]);
+
+  const lastAssistant = [...turns].reverse().find((t) => t.role === "assistant" && t.meta);
+  const lastUser = [...turns].reverse().find((t) => t.role === "user");
+
+  async function send(text: string) {
+    const content = text.trim();
+    if (!content || streaming || !chosen) return;
+    const history = turns.filter((t) => t.role !== "error").map((t) => ({ role: t.role, content: t.content }));
+    const messages = [...(system.trim() ? [{ role: "system", content: system.trim() }] : []), ...history, { role: "user", content }];
+    setTurns((t) => [...t, { role: "user", content }, { role: "assistant", content: "", model: chosen }]);
+    setInput("");
+    setStreaming(true);
+    const ctrl = new AbortController();
+    abort.current = ctrl;
+    const update = (fn: (last: Turn) => Turn) => setTurns((t) => [...t.slice(0, -1), fn(t[t.length - 1])]);
+    await streamChat(
+      { model: chosen, messages, temperature, max_tokens: maxTokens },
+      {
+        onDelta: (d) => update((last) => ({ ...last, content: last.content + d })),
+        onDone: (meta, usage) => update((last) => ({ ...last, meta, usage })),
+        onError: (err) => update(() => ({ role: "error", content: explain(err) })),
+      },
+      ctrl.signal,
+    );
+    setStreaming(false);
+    abort.current = null;
+    bumpUsage();
+  }
+
+  function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    send(input);
+  }
+
+  function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send(input);
+    }
+  }
+
+  const meta = lastAssistant?.meta;
+  const ents = Object.entries(meta?.pii_entities ?? {});
+
+  return (
+    <div className="page">
+      <PageHead
+        title="Playground"
+        sub="Talk to any configured model through the full gateway pipeline and see exactly what it did."
+        actions={
+          <>
+            <button type="button" className="btn" onClick={() => setTurns([])} disabled={!turns.length || streaming}>
+              <Eraser aria-hidden /> Clear
+            </button>
+            <button type="button" className="btn" onClick={() => setCodeOpen(true)}>
+              <Code2 aria-hidden /> Copy as code
+            </button>
+          </>
+        }
+      />
+
+      <div className="playground">
+        <section className="panel chat" aria-label="Chat">
+          <div className="chat-controls">
+            <Field label="Model" htmlFor="pg-model" className="model">
+              <select id="pg-model" className="select mono" value={chosen} onChange={(e) => setModel(e.target.value)} disabled={!list.length}>
+                {!list.length && <option>Loading models…</option>}
+                {list.map((m) => (
+                  <option key={m.id} value={m.id} disabled={!m.available}>
+                    {m.id}{m.available ? "" : " — no API key"}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label={`Temperature · ${temperature.toFixed(1)}`} htmlFor="pg-temp">
+              <input id="pg-temp" type="range" min={0} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(Number(e.target.value))} />
+            </Field>
+            <Field label="Max tokens" htmlFor="pg-max">
+              <input id="pg-max" className="input mono" type="number" min={1} max={4096} value={maxTokens}
+                onChange={(e) => setMaxTokens(Math.max(1, Math.min(4096, Number(e.target.value) || 1)))} />
+            </Field>
+            <details style={{ gridColumn: "1 / -1" }}>
+              <summary className="label" style={{ cursor: "pointer" }}>System prompt{system ? " · set" : ""}</summary>
+              <label htmlFor="pg-system" className="sr-only">System prompt</label>
+              <textarea id="pg-system" className="textarea" style={{ marginTop: 8, minHeight: 64 }} placeholder="You are a concise assistant…"
+                value={system} onChange={(e) => setSystem(e.target.value)} />
+            </details>
+          </div>
+
+          <div className="chat-log" ref={log} aria-live="polite" aria-busy={streaming}>
+            {turns.length === 0 ? (
+              <div className="empty" style={{ margin: "auto" }}>
+                <h3>Send a prompt to see the pipeline work</h3>
+                <p>Include a name, email or card number: the gateway masks it before the model sees it, then restores it in the reply for you.</p>
+                <div className="row" style={{ justifyContent: "center", marginTop: 4 }}>
+                  {SUGGESTIONS.map((s) => (
+                    <button key={s.label} type="button" className="btn btn-sm" onClick={() => setInput(s.text)}>{s.label}</button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              turns.map((t, i) => {
+                const live = streaming && i === turns.length - 1;
+                if (t.role === "error") {
+                  return <div key={i} className="bubble system-note" role="alert">{t.content}</div>;
+                }
+                return (
+                  <div key={i} className={`bubble ${t.role}`}>
+                    <span className={live ? "caret" : undefined}>{t.content || (live ? "" : "(empty reply)")}</span>
+                    {t.role === "assistant" && t.meta && (
+                      <div className="bubble-meta">
+                        <span>{t.meta.fallback_from ? `${t.meta.fallback_from} → ${servedModel(t.meta)}` : `${servedModel(t.meta, t.model)} · ${t.meta.provider}`}</span>
+                        <span>{ms(t.meta.latency_ms)}</span>
+                        <span>{t.meta.cache_hit ? "cached · $0.00" : money(t.meta.cost_usd)}</span>
+                        {Object.keys(t.meta.pii_entities).length > 0 && <span className="accent">PII masked</span>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <form className="composer" onSubmit={onSubmit}>
+            <label htmlFor="pg-input" className="sr-only">Message</label>
+            <textarea id="pg-input" className="textarea" rows={1} placeholder={chosen ? `Message ${chosen}…  (Enter to send, Shift+Enter for a new line)` : "No model available"}
+              value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={onKey} disabled={!chosen} />
+            {streaming ? (
+              <button type="button" className="btn btn-icon" onClick={() => abort.current?.abort()} aria-label="Stop generating"><Square aria-hidden /></button>
+            ) : (
+              <button type="submit" className="btn btn-primary btn-icon" disabled={!input.trim() || !chosen} aria-label="Send"><Send aria-hidden /></button>
+            )}
+          </form>
+        </section>
+
+        <aside className="panel inspector" aria-label="Inspector">
+          <section>
+            <h3>Inspector <span className="badge">{meta ? "last reply" : "waiting"}</span></h3>
+            {!meta && <p className="muted" style={{ fontSize: 13 }}>After a reply, this shows what left the gateway, which checks ran and what it cost.</p>}
+            {chosenModel?.pricing && (
+              <p className="muted mono" style={{ fontSize: 12 }}>
+                {chosen}: ${chosenModel.pricing.input_per_1m}/M in · ${chosenModel.pricing.output_per_1m}/M out
+              </p>
+            )}
+          </section>
+          {meta && lastUser && (
+            <>
+              <section>
+                <h3>You sent</h3>
+                <div className="diff"><div className="message">{lastUser.content}</div></div>
+                <h3 style={{ marginTop: 12 }}>The model saw</h3>
+                <div className="diff"><div className="message"><Masked text={meta.masked_prompt} /></div></div>
+                {ents.length > 0 && (
+                  <div className="row" style={{ marginTop: 10 }}>
+                    {ents.map(([k, v]) => <span key={k} className="badge accent">{v} × {ENTITY_LABEL[k] ?? k}</span>)}
+                  </div>
+                )}
+              </section>
+              <section>
+                <h3>Result</h3>
+                <dl className="facts">
+                  <dt>Provider</dt><dd>{meta.provider}</dd>
+                  <dt>Model</dt><dd>{servedModel(meta, lastAssistant?.model)}{meta.fallback_from ? " (fallback)" : ""}</dd>
+                  <dt>Tokens in / out</dt><dd>{num(lastAssistant?.usage?.prompt_tokens)} / {num(lastAssistant?.usage?.completion_tokens)}</dd>
+                  <dt>Cost</dt><dd>{meta.cache_hit ? "$0.00" : money(meta.cost_usd)}</dd>
+                  <dt>Latency</dt><dd>{ms(meta.latency_ms)}</dd>
+                  <dt>Cache</dt><dd>{meta.cache_hit ? "hit" : "miss"}</dd>
+                </dl>
+                {meta.warnings.length > 0 && <p className="hint" style={{ marginTop: 8 }}>Warnings: {meta.warnings.join("; ")}</p>}
+              </section>
+              <section>
+                <h3>
+                  Pipeline
+                  <Link href={`/requests/${meta.request_id}`} className="btn btn-ghost btn-sm">Full trace</Link>
+                </h3>
+                <Timeline trace={meta.trace} />
+              </section>
+            </>
+          )}
+        </aside>
+      </div>
+
+      <Dialog open={codeOpen} onClose={() => setCodeOpen(false)} wide title="Call this from your code"
+        description={<>Any OpenAI SDK works: point it at the gateway and use a gateway key. <Link href="/keys">Create a key</Link> and export it as <code>AI_GATEWAY_KEY</code>.</>}>
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <Segmented label="Language" value={lang} onChange={setLang}
+            options={[{ value: "python", label: "Python" }, { value: "js", label: "JavaScript" }, { value: "curl", label: "curl" }]} />
+          {activeKeys.length > 0 ? (
+            <span className="row" style={{ gap: 6 }}>
+              <label htmlFor="pg-key" className="label">Key</label>
+              <select id="pg-key" className="select mono" style={{ width: "auto", minHeight: 30, fontSize: 12.5 }}
+                value={selectedKey ? String(selectedKey.id) : ""} onChange={(e) => setKeyId(e.target.value)}>
+                {activeKeys.map((k) => <option key={k.id} value={String(k.id)}>{k.name} ({k.prefix}…{k.last4})</option>)}
+              </select>
+            </span>
+          ) : keys ? (
+            <span className="hint">No key can call {chosen || "this model"} yet. <Link href="/keys">Create one</Link>.</span>
+          ) : null}
+        </div>
+        <CodeBlock label={`${lang} example`} code={snippet(lang, base, chosen || "demo/echo", input || lastUser?.content || "", selectedKey)} />
+      </Dialog>
+    </div>
+  );
+}

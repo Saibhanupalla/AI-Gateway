@@ -64,6 +64,11 @@ cache:
   enabled: true
   ttl_seconds: 3600
 
+# Monthly spend target shown on the Overview (display only; enforce limits with rate limits).
+# MONTHLY_BUDGET_USD in the environment overrides it.
+budget:
+  monthly_usd: 100
+
 pii:
   # Presidio entity types to mask before a prompt leaves the gateway.
   entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IP_ADDRESS, US_SSN, IBAN_CODE, LOCATION]

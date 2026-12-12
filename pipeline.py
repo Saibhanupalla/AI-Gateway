@@ -408,6 +408,10 @@ class Stream:
                         out = restorer.feed(delta)
                         if out:
                             yield out
+        except (GeneratorExit, asyncio.CancelledError):
+            # The client went away mid-stream: record what was generated so usage and limits stay accurate.
+            self._store_cancelled("".join(parts), input_tokens, output_tokens, t)
+            raise
         except Exception as e:
             self.error = f"Stream interrupted: {type(e).__name__}"
             ctx.step("provider", "error", t, error=self.error)
@@ -431,16 +435,32 @@ class Stream:
                 self.error = e.message
                 return
             out = restorer.feed(masked)
-            if out:
-                yield out
         else:
             ctx.step("output", "passed", time.perf_counter(), checked=0)
-        tail = restorer.flush()
-        if tail:
-            yield tail
+            out = ""
+        out += restorer.flush()
+        # Stored before the last yield so a disconnect here can't lose the finished request.
         self.result = _finish(ctx, masked_output=masked, model=self.model, provider=self.provider,
                               fallback_from=self.fallback_from, input_tokens=input_tokens,
                               output_tokens=output_tokens, cache_hit=cache_hit)
+        if out:
+            yield out
+
+    def _store_cancelled(self, masked: str, input_tokens: Optional[int], output_tokens: Optional[int],
+                         started: float):
+        ctx = self.ctx
+        if self.provider == "cache":
+            input_tokens, output_tokens = 0, count_tokens(masked, self.model)
+        else:
+            input_tokens, output_tokens, _ = _usage(ctx, input_tokens, output_tokens, masked, self.model)
+        cost = 0.0 if self.provider == "cache" else compute_cost(self.model, input_tokens, output_tokens,
+                                                                 ctx.config.pricing)
+        self.error = "Client disconnected before the stream finished"
+        ctx.step("output", "cancelled", started, chars=len(masked))
+        ctx.store("cancelled", response=masked or None, error=self.error, provider=self.provider, model=self.model,
+                  fallback_from=self.fallback_from, input_tokens=input_tokens, output_tokens=output_tokens,
+                  cost=cost, cache_hit=self.provider == "cache")
+        finalize(ctx.usage_ids, input_tokens + output_tokens)
 
 
 async def start_stream(ctx: Context) -> Stream:

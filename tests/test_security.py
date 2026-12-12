@@ -137,10 +137,10 @@ def test_no_default_accounts_outside_demo():
 def test_setup_flow_creates_first_admin_once(client):
     session = get_session()
     admin_role = session.exec(select(Role).where(Role.name == "admin")).one()
-    admins = session.exec(select(DBUser).where(DBUser.role_id == admin_role.id,
-                                               DBUser.disabled == False)).all()  # noqa: E712
+    user_role = session.exec(select(Role).where(Role.name == "user")).one()
+    admins = session.exec(select(DBUser).where(DBUser.role_id == admin_role.id)).all()
     for admin in admins:
-        admin.disabled = True
+        admin.role_id = user_role.id
         session.add(admin)
     session.commit()
     try:
@@ -153,15 +153,31 @@ def test_setup_flow_creates_first_admin_once(client):
         assert me.json()["role"] == "admin"
         assert client.get("/setup/status").json()["needs_setup"] is False
         assert client.post("/setup", json={"username": "evil", "password": "evil-pass-12"}).status_code == 409
+
+        # a disabled admin still counts: disabling every admin must not reopen unauthenticated setup
+        founder = session.exec(select(DBUser).where(DBUser.username == "founder")).one()
+        founder.disabled = True
+        session.add(founder)
+        session.commit()
+        assert client.get("/setup/status").json()["needs_setup"] is False
+        assert client.post("/setup", json={"username": "evil", "password": "evil-pass-12"}).status_code == 409
     finally:
         for admin in admins:
-            admin.disabled = False
+            admin.role_id = admin_role.id
             session.add(admin)
         founder = session.exec(select(DBUser).where(DBUser.username == "founder")).first()
         if founder:
             session.delete(founder)
         session.commit()
         session.close()
+
+
+def test_login_throttle_forgets_idle_usernames():
+    from auth import LoginThrottle
+    throttle = LoginThrottle()
+    for i in range(50):
+        assert throttle.retry_after(f"nobody-{i}", "1.2.3.4") == 0
+    assert len(throttle._failures) == 0
 
 
 # SEC-7

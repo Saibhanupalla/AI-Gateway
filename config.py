@@ -136,6 +136,7 @@ class GatewayConfig:
     cache: CacheConfig = field(default_factory=CacheConfig)
     pii: PIIConfig = field(default_factory=PIIConfig)
     pricing: Dict[str, Price] = field(default_factory=dict)
+    budget_monthly_usd: Optional[float] = None
 
     def provider_for_model(self, model: str) -> Optional[ProviderConfig]:
         for pconf in self.providers.values():
@@ -209,4 +210,6 @@ def load_config(path: Optional[str] = None) -> GatewayConfig:
         for model, p in (raw.get("pricing") or {}).items()
     }
 
-    return GatewayConfig(providers=providers, routing=routing, cache=cache, pii=pii, pricing=pricing)
+    budget = (raw.get("budget") or {}).get("monthly_usd")
+    return GatewayConfig(providers=providers, routing=routing, cache=cache, pii=pii, pricing=pricing,
+                         budget_monthly_usd=float(budget) if budget is not None else None)

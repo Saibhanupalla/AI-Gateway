@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlmodel import select
 
+from analytics import router as analytics_router
 from audit import log_audit
 from auth import (
     User,
@@ -93,6 +94,7 @@ app.add_middleware(
 )
 
 app.include_router(openai_router)
+app.include_router(analytics_router)
 
 init_db()
 if settings.demo_mode:
@@ -882,27 +884,6 @@ def analytics_summary(current_user: User = Depends(check_admin_role)):
         "model_usage": model_usage,
         "provider_usage": provider_usage,
     }
-
-
-@app.get("/analytics/requests")
-def analytics_requests(limit: int = 50, current_user: User = Depends(check_admin_role)):
-    limit = max(1, min(limit, 500))
-    session = get_session()
-    try:
-        prompts = session.exec(select(Prompt).order_by(text("id DESC")).limit(limit)).all()
-        names = {u.id: u.username for u in session.exec(select(DBUser)).all()}
-    finally:
-        session.close()
-    return [
-        {
-            "id": p.id, "request_id": p.request_id, "username": names.get(p.user_id, "unknown"),
-            "model": p.model, "provider": p.provider, "status": p.status, "tokens_used": p.tokens_used,
-            "cost_usd": p.cost_usd, "cache_hit": p.cache_hit, "latency_ms": p.latency_ms,
-            "pii_count": p.pii_count, "created_at": p.created_at,
-            "prompt_preview": (p.prompt_text or "")[:100], "response_preview": (p.llm_response or "")[:200],
-        }
-        for p in prompts
-    ]
 
 
 @app.get("/analytics/users")

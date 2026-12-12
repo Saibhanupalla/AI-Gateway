@@ -179,9 +179,66 @@ def test_analytics_endpoints(client, admin_h, user_h):
     client.post("/prompt", headers=user_h, json={"prompt": "hello there"})
     data = client.get("/analytics/summary", headers=admin_h).json()
     assert data["total_requests"] == 1 and "model_usage" in data
-    rows = client.get("/analytics/requests?limit=10", headers=admin_h).json()
-    assert rows[0]["status"] == "ok"
+    rows = client.get("/analytics/requests", headers=admin_h).json()
+    assert rows["total"] == 1 and rows["items"][0]["status"] == "ok"
     assert client.get("/analytics/users", headers=admin_h).status_code == 200
+
+
+def test_overview_pipeline_counts(client, admin_h, user_h):
+    client.post("/admin/guardrails", headers=admin_h, json={
+        "name": "No passwords", "stage": "pre", "check_type": "prohibited_topics",
+        "config_json": '{"topics": ["password"]}'})
+    client.post("/admin/rate-limits", headers=admin_h, json={
+        "scope": "user", "target": "user", "window": "hour", "max_requests": 3})
+    client.post("/prompt", headers=user_h, json={"prompt": "Email jane@example.com"})
+    client.post("/prompt", headers=user_h, json={"prompt": "Email jane@example.com"})  # cache hit
+    client.post("/prompt", headers=user_h, json={"prompt": "the password"})  # blocked
+    client.post("/prompt", headers=user_h, json={"prompt": "over the limit"})  # 429
+
+    data = client.get("/analytics/overview?range=24h", headers=admin_h).json()
+    p = data["pipeline"]
+    assert p["auth"] == {"passed": 4, "blocked": 0}
+    assert p["budget"] == {"passed": 3, "blocked": 1}
+    assert (p["guardrails"]["passed"], p["guardrails"]["blocked"]) == (2, 1)
+    assert (p["pii"]["masked"], p["pii"]["entities"]) == (2, 2)
+    assert (p["cache"]["hits"], p["cache"]["hit_rate"]) == (1, 50.0)
+    assert p["provider"]["calls"] == 1 and p["provider"]["p95_ms"] is not None
+    assert len(data["series"]) == 24 and sum(b["requests"] for b in data["series"]) == 4
+    assert data["month"]["budget_usd"] is None or data["month"]["budget_usd"] >= 0
+    assert len(data["recent"]) == 4
+    assert client.get("/analytics/overview?range=1y", headers=admin_h).status_code == 400
+
+
+def test_requests_explorer_filters_detail_and_csv(client, admin_h, user_h, userb_h):
+    for text in ("alpha one", "beta two", "Email jane@example.com"):
+        client.post("/prompt", headers=user_h, json={"prompt": text})
+    client.post("/prompt", headers=userb_h, json={"prompt": "userb private"})
+
+    page = client.get("/analytics/requests?page=1&page_size=2", headers=admin_h).json()
+    assert (page["total"], len(page["items"])) == (4, 2)
+    assert client.get("/analytics/requests?q=beta", headers=admin_h).json()["total"] == 1
+    assert client.get("/analytics/requests?pii=yes", headers=admin_h).json()["total"] == 1
+    assert client.get("/analytics/requests?user=userb", headers=admin_h).json()["total"] == 1
+    assert client.get("/analytics/requests?status=error", headers=admin_h).json()["total"] == 0
+    today = page["items"][0]["created_at"][:10]
+    assert client.get(f"/analytics/requests?date_from={today}&date_to={today}",
+                      headers=admin_h).json()["total"] == 4
+
+    own = client.get("/analytics/requests", headers=user_h).json()
+    assert own["total"] == 3  # regular users only see their own requests
+
+    rid = client.get("/analytics/requests?pii=yes", headers=admin_h).json()["items"][0]["request_id"]
+    detail = client.get(f"/analytics/requests/{rid}", headers=admin_h).json()
+    assert detail["messages"][0]["content"] == "Email <EMAIL_1>"
+    assert [s["stage"] for s in detail["trace"]][:2] == ["auth", "budget"]
+    assert client.get(f"/analytics/requests/{rid}", headers=userb_h).status_code == 404
+
+    csv_text = client.get("/analytics/requests.csv?pii=yes", headers=admin_h).text
+    assert csv_text.splitlines()[0].startswith("created_at,request_id")
+    assert "EMAIL_ADDRESS:1" in csv_text and "jane@" not in csv_text
+
+    filters = client.get("/analytics/filters", headers=admin_h).json()
+    assert "fake-model" in filters["models"] and "userb" in filters["users"]
 
 
 def test_audit_logs_admin_only(client, admin_h, user_h):

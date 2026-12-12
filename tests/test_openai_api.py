@@ -250,3 +250,11 @@ def test_dashboard_session_can_use_v1(client, user_h):
     body = r.json()
     assert body["gateway"]["pii_entities"] == {"EMAIL_ADDRESS": 1}
     assert "EMAIL_1" in body["choices"][0]["message"]["content"]
+
+
+# M2 review: the create response describes the key just created, not the newest row
+def test_create_key_response_matches_created_key(client, user_h, new_key):
+    created = new_key(name="first", rate_limit={"window": "hour", "max_requests": 5})
+    assert created["name"] == "first" and created["key"].endswith(created["last4"])
+    assert created["rate_limit"] == {"window": "hour", "max_requests": 5, "max_tokens": None}
+    assert created["usage"] == {"requests": 0, "tokens": 0, "cost_usd": 0.0}

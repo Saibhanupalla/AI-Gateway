@@ -102,6 +102,7 @@ def _to_messages(req: ChatCompletionRequest) -> list[LLMMessage]:
 def _gateway_meta(result) -> dict:
     return {
         "request_id": result.request_id,
+        "masked_prompt": result.masked_prompt,
         "provider": result.provider,
         "requested_model": result.requested_model,
         "fallback_from": result.fallback_from,
@@ -244,7 +245,15 @@ def create_api_key(req: CreateKeyRequest, current_user: User = Depends(get_curre
                                    req.rate_limit.model_dump() if req.rate_limit else None)
     log_audit(action="create_api_key", username=current_user.username, user_id=current_user.id,
               details=f"key={key.id} name={key.name} prefix={key.prefix}")
-    return {**api_keys.list_keys(current_user.id)[0], "key": raw,
+    rule = None
+    if key.rate_limit_id:
+        from database import RateLimit, get_session
+        session = get_session()
+        try:
+            rule = session.get(RateLimit, key.rate_limit_id)
+        finally:
+            session.close()
+    return {**api_keys.key_dict(key, rule=rule, owner=current_user.username), "key": raw,
             "note": "Store this key now: it is shown only once."}
 
 

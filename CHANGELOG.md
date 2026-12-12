@@ -3,6 +3,53 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-12 — V2 M3: dashboard rebuild
+
+### Added
+- **New dashboard** (Next.js App Router) with real URLs: `/overview`, `/requests`, `/requests/[id]`,
+  `/playground`, `/keys`, `/limits`, `/guardrails`, `/policies`, `/users`, `/settings`, `/login`,
+  `/setup`. The 995-line single page is replaced by pages, shared components and one design system
+  (`app/globals.css`): warm grey ground, white panels, near-black type, one signal orange, Geist and
+  Geist Mono via `next/font`, Lucide icons, light and dark themes.
+- **Overview:** month-to-date spend against a budget with a progress line, a hand-built SVG spend
+  chart (24h/7d/30d, "Today" marker, keyboard-readable values), the request pipeline strip (Auth →
+  Budget → Guardrails → PII masking → Cache → Provider with per-stage counts; each stage links to the
+  matching requests) and the last 10 requests.
+- **Requests:** server-side pagination, search and filters (status, model, user, key, PII, cache,
+  dates) kept in the URL, CSV export, and a detail page with a step-by-step trace (decision and timing
+  per stage, provider attempts), the masked messages the model saw, and cost.
+- **Playground:** streaming chat with history, system prompt, temperature and max tokens; models
+  without a key are greyed out and listed last. An inspector shows what you sent vs what the model
+  saw (placeholder chips), entity counts, provider/fallback, tokens, cost, latency, cache and the
+  full trace. "Copy as code" for Python, JavaScript and curl, labelled with one of your keys.
+- **Keys** (create → shown once with copy and a ready-to-run snippet; revoke with confirm; usage),
+  **Limits** (edit, toggle, delete with confirm; budget card), **Guardrails** (structured fields per
+  check, presets, "test this rule"), **Policies**, **Users** (create, edit role/department, disable,
+  usage) and **Settings** (theme, provider status, stored provider keys, routing, cache/PII, audit log).
+- Usage meter in the sidebar with a hover/focus breakdown; skeletons, empty states with a next step,
+  error states with retry, toasts; 401 redirects to `/login` with "Session expired" and returns you
+  to the page you were on. A "waking the gateway up" screen while the backend is unreachable.
+- Mobile: the sidebar becomes a `<dialog>` drawer, tables become stacked rows, the playground stacks.
+  Accessibility: links for navigation, native modal `<dialog>`s (focus trap, Escape, focus returns),
+  labelled inputs, skip link, AA contrast in both themes, reduced motion.
+- Backend for the dashboard: `GET /analytics/overview`, paginated and filterable
+  `GET /analytics/requests`, `GET /analytics/requests.csv`, `GET /analytics/requests/{id}`,
+  `GET /analytics/filters` (non-admins see only their own requests), a `budget.monthly_usd` config
+  value (`MONTHLY_BUDGET_USD` overrides), and `masked_prompt` in the `gateway` metadata.
+- The dashboard reads the backend URL at runtime from `API_URL` (`/api/config`).
+
+### Fixed (from M1/M2 review notes)
+- A client that disconnects mid-stream is now stored as `status=cancelled` with the partial masked
+  reply and estimated tokens, and its reserved rate-limit usage is finalized, so token limits no longer
+  undercount.
+- `POST /keys` builds its response from the key it just created instead of the newest row.
+- `/setup` stays closed while any admin account exists, even if every admin is disabled.
+- The login throttle drops idle usernames instead of keeping an entry per name tried.
+
+### Removed
+- Recharts, the create-next-app leftovers (template README, `public/*.svg`, `page.module.css`) and
+  the old admin-only `/analytics/requests` list (replaced by the paginated endpoint).
+
 ## 2026-12-08 — V2 M2: developer API
 
 ### Added

@@ -229,3 +229,35 @@ def test_warn_guardrail_lets_request_through(client, admin_h, user_h):
         "config_json": '{"max_characters": 3}', "action": "warn"})
     body = _prompt(client, user_h, "longer than three").json()
     assert body["warnings"] and "Long" in body["warnings"][0]
+
+
+# M2 review: a client that disconnects mid-stream still leaves a row and finalized usage
+def test_cancelled_stream_is_stored_with_usage(client, admin_h):
+    from auth import get_user
+    from database import RateLimitUsage
+    from pipeline import Caller, ChatRequest, prepare, start_stream
+    from providers import LLMMessage
+
+    client.post("/admin/rate-limits", headers=admin_h, json={
+        "scope": "user", "target": "user", "window": "hour", "max_tokens": 100000})
+    FAKES["fake"].behavior.reply = "one two three four five six seven eight nine ten " * 5
+    FAKES["fake"].behavior.chunk_size = 4
+
+    async def scenario():
+        ctx = await prepare(Caller(user=get_user("user")),
+                            ChatRequest(messages=[LLMMessage("user", "count please")], model="fake-model"))
+        stream = await start_stream(ctx)
+        gen = stream.deltas()
+        first = await gen.__anext__()
+        await gen.aclose()
+        return first, stream
+
+    first, stream = asyncio.run(scenario())
+    assert first and stream.result is None
+    row = _rows()[-1]
+    assert row.status == "cancelled"
+    assert row.output_tokens and row.input_tokens and row.llm_response
+    session = get_session()
+    usage = session.exec(select(RateLimitUsage).order_by(RateLimitUsage.id.desc())).first()
+    session.close()
+    assert usage.tokens_used == row.input_tokens + row.output_tokens
