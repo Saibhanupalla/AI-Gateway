@@ -4,20 +4,29 @@ A self-hostable LLM gateway: one OpenAI-compatible endpoint in front of OpenAI, 
 local models that masks personal data before it leaves, enforces budgets, rate limits and guardrails,
 caches, falls back between providers, and shows where every token and dollar went.
 
-## Recruiter demo (no provider keys)
+## Recruiter demo (local echo or optional Gemini)
 
 Run the API with `DEMO_MODE=true PII_SPACY_MODEL=en_core_web_sm` after installing
 the small spaCy model. Use one worker. The dashboard detects demo mode from
-`/health`. Only `demo/echo` runs: it demonstrates masking and streaming, not AI
+`/health`. Without a key, `demo/echo` demonstrates masking and streaming, not AI
 inference. Use fictional inputs. The 500 historical requests are simulated.
 Configuration and keys are read-only. Restarting resets the demo database,
 sessions and quotas (20 prompts/session, 300 total per UTC day, 500 input tokens).
+
+Optional: set `GOOGLE_API_KEY` **only on the backend** using an AI Studio
+project without billing. Playground then prefers `gemini-3.1-flash-lite`.
+Google may use submitted content to improve its products; masking can miss details.
+Select `demo/echo` to keep the chat local to the gateway. Gemini falls back to
+echo on exhaustion or failure before streaming starts. Limits are 512 output
+tokens, 10 Gemini attempts per browser and 20 total (`DEMO_GEMINI_DAILY_LIMIT`)
+per UTC day. Browser IDs are resettable and counters restart with the process;
+these are demo limits, not billing controls.
 
 ### Render backend + Vercel dashboard
 
 [Deploy the demo API to Render](https://render.com/deploy?repo=https://github.com/Saibhanupalla/AI-Gateway/tree/v2)
 using the Free plan. The Blueprint builds the demo Dockerfile from `v2` and
-checks `/ready`. Do not add provider keys. The free service can sleep when idle.
+checks `/ready`. The free service can sleep when idle.
 Verify `/health` returns `demo_mode: true`, then set `API_URL` on the Vercel
 Next.js project (`dashboard/`) to the actual `https://…onrender.com` origin.
 Set `CORS_ORIGINS` on Render to the exact dashboard production origin if it

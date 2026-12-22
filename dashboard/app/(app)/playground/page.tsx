@@ -11,6 +11,7 @@ import { CodeBlock, Dialog, Field, Segmented } from "@/components/ui";
 import { apiBase, ApiError, GatewayMeta, streamChat } from "@/lib/api";
 import { ENTITY_LABEL, money, ms, num } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
+import { demoModels, ECHO, replyInfo } from "@/lib/playground";
 import type { ApiKeyRow, Model } from "@/lib/types";
 
 interface Turn {
@@ -19,6 +20,7 @@ interface Turn {
   meta?: GatewayMeta | null;
   usage?: { prompt_tokens: number; completion_tokens: number } | null;
   model?: string;
+  streamedModel?: string;
 }
 
 const SUGGESTIONS = [
@@ -29,7 +31,7 @@ const SUGGESTIONS = [
 
 const DEMO_SUGGESTIONS = [
   { label: "Mask personal data", text: "Contact Jane Cooper at jane@example.com or +1 415 555 0134." },
-  { label: "Simple echo", text: "Hello from the gateway!" },
+  { label: "Explain the gateway", text: "Explain what an AI gateway does in two sentences." },
 ];
 
 function snippet(lang: string, base: string, model: string, prompt: string, key?: ApiKeyRow) {
@@ -63,11 +65,6 @@ const reply = await client.chat.completions.create({
 console.log(reply.choices[0].message.content);`;
 }
 
-function servedModel(meta: GatewayMeta, requested?: string): string {
-  const model = meta.trace.find((s) => s.stage === "provider")?.detail?.model;
-  return typeof model === "string" ? model : requested ?? meta.requested_model;
-}
-
 function explain(err: ApiError): string {
   if (err.status === 429) return `${err.message}${err.retryAfter ? ` Try again in ${err.retryAfter} s.` : ""}`;
   if (err.status === 422) return `Blocked by a guardrail before reaching the model. ${err.message}`;
@@ -96,9 +93,10 @@ export default function PlaygroundPage() {
 
   const { data: keys } = useApi<ApiKeyRow[]>(codeOpen ? "/keys" : null);
   const [keyId, setKeyId] = useState("");
-  const list = (models?.data ?? []).filter((m) => !demoMode || m.id === "demo/echo")
+  const list = demoMode ? demoModels(models?.data ?? []) : [...(models?.data ?? [])]
     .sort((a, b) => Number(b.available) - Number(a.available));
-  const chosen = model || list.find((m) => m.default && m.available)?.id || list.find((m) => m.available)?.id || "";
+  const chosen = model || (demoMode ? list[0]?.id : list.find((m) => m.default && m.available)?.id || list.find((m) => m.available)?.id) || "";
+  const tokenLimit = demoMode ? 512 : 4096;
   const activeKeys = (keys ?? []).filter((k) => k.status === "active" && (!k.allowed_models || !chosen || k.allowed_models.includes(chosen)));
   const selectedKey = activeKeys.find((k) => String(k.id) === keyId) ?? activeKeys[0];
   const chosenModel = list.find((m) => m.id === chosen);
@@ -111,7 +109,7 @@ export default function PlaygroundPage() {
     log.current?.scrollTo({ top: log.current.scrollHeight });
   }, [turns]);
 
-  const lastAssistant = [...turns].reverse().find((t) => t.role === "assistant" && t.meta);
+  const lastAssistant = turns[turns.length - 1]?.role === "assistant" ? turns[turns.length - 1] : undefined;
   const lastUser = [...turns].reverse().find((t) => t.role === "user");
 
   async function send(text: string) {
@@ -126,10 +124,10 @@ export default function PlaygroundPage() {
     abort.current = ctrl;
     const update = (fn: (last: Turn) => Turn) => setTurns((t) => [...t.slice(0, -1), fn(t[t.length - 1])]);
     await streamChat(
-      { model: chosen, messages, temperature, max_tokens: maxTokens },
+      { model: chosen, messages, temperature, max_tokens: Math.min(maxTokens, tokenLimit) },
       {
         onDelta: (d) => update((last) => ({ ...last, content: last.content + d })),
-        onDone: (meta, usage) => update((last) => ({ ...last, meta, usage })),
+        onDone: (meta, usage, streamedModel) => update((last) => ({ ...last, meta, usage, streamedModel })),
         onError: (err) => update(() => ({ role: "error", content: explain(err) })),
       },
       ctrl.signal,
@@ -152,13 +150,14 @@ export default function PlaygroundPage() {
   }
 
   const meta = lastAssistant?.meta;
+  const result = replyInfo(lastAssistant?.model ?? chosen, meta, lastAssistant?.streamedModel);
   const ents = Object.entries(meta?.pii_entities ?? {});
 
   return (
     <div className="page">
       <PageHead
         title="Playground"
-        sub={demoMode ? "Send a fictional example and inspect how the gateway masks it before the local echo."
+        sub={demoMode ? "Try a fictional prompt and inspect how the gateway handles it. Switching models clears the chat and draft."
           : "Talk to any configured model through the full gateway pipeline and see exactly what it did."}
         actions={
           <>
@@ -174,22 +173,29 @@ export default function PlaygroundPage() {
 
       <div className="playground">
         <section className="panel chat" aria-label="Chat">
-          {demoMode ? (
+          {demoMode && !chosen ? (
             <div className="notice">
-              {chosen ? "demo/echo · No external AI" : loading ? "Loading local echo…" : (
+              {loading ? "Loading models…" : (
                 <>
-                  <span role="alert">{error?.message || "Local echo is unavailable."}</span>
+                  <span role="alert">{error?.message || "No demo model available."}</span>
                   <button className="btn btn-sm" type="button" onClick={reload}>Retry</button>
                 </>
               )}
             </div>
           ) : <div className="chat-controls">
             <Field label="Model" htmlFor="pg-model" className="model">
-              <select id="pg-model" className="select mono" value={chosen} onChange={(e) => setModel(e.target.value)} disabled={!list.length}>
+              <select id="pg-model" className="select mono" value={chosen} disabled={!list.length || (demoMode && streaming)}
+                onChange={(e) => {
+                  if (demoMode) {
+                    setTurns([]);
+                    setInput("");
+                  }
+                  setModel(e.target.value);
+                }}>
                 {!list.length && <option>Loading models…</option>}
                 {list.map((m) => (
                   <option key={m.id} value={m.id} disabled={!m.available}>
-                    {m.id}{m.available ? "" : " — no API key"}
+                    {m.id}{demoMode && m.id === ECHO ? " — local only" : m.available ? "" : " — no API key"}
                   </option>
                 ))}
               </select>
@@ -197,16 +203,16 @@ export default function PlaygroundPage() {
             <Field label={`Temperature · ${temperature.toFixed(1)}`} htmlFor="pg-temp">
               <input id="pg-temp" type="range" min={0} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(Number(e.target.value))} />
             </Field>
-            <Field label="Max tokens" htmlFor="pg-max">
-              <input id="pg-max" className="input mono" type="number" min={1} max={4096} value={maxTokens}
-                onChange={(e) => setMaxTokens(Math.max(1, Math.min(4096, Number(e.target.value) || 1)))} />
+            <Field label={demoMode ? "Max tokens (≤512)" : "Max tokens"} htmlFor="pg-max">
+              <input id="pg-max" className="input mono" type="number" min={1} max={tokenLimit} value={maxTokens}
+                onChange={(e) => setMaxTokens(Math.max(1, Math.min(tokenLimit, Number(e.target.value) || 1)))} />
             </Field>
-            <details style={{ gridColumn: "1 / -1" }}>
+            {!demoMode && <details style={{ gridColumn: "1 / -1" }}>
               <summary className="label" style={{ cursor: "pointer" }}>System prompt{system ? " · set" : ""}</summary>
               <label htmlFor="pg-system" className="sr-only">System prompt</label>
               <textarea id="pg-system" className="textarea" style={{ marginTop: 8, minHeight: 64 }} placeholder="You are a concise assistant…"
                 value={system} onChange={(e) => setSystem(e.target.value)} />
-            </details>
+            </details>}
           </div>}
 
           <div className="chat-log" ref={log} aria-live="polite" aria-busy={streaming}>
@@ -224,15 +230,20 @@ export default function PlaygroundPage() {
             ) : (
               turns.map((t, i) => {
                 const live = streaming && i === turns.length - 1;
+                const reply = replyInfo(t.model ?? chosen, t.meta, t.streamedModel);
                 if (t.role === "error") {
                   return <div key={i} className="bubble system-note" role="alert">{t.content}</div>;
                 }
                 return (
                   <div key={i} className={`bubble ${t.role}`}>
+                    {reply.fallback && <div className="notice" role="status">
+                      Fallback: {reply.model === ECHO ? "Local echo" : "Another model"} replied instead of {reply.fallback}.
+                    </div>}
                     <span className={live ? "caret" : undefined}>{t.content || (live ? "" : "(empty reply)")}</span>
                     {t.role === "assistant" && t.meta && (
                       <div className="bubble-meta">
-                        <span>{t.meta.fallback_from ? `${t.meta.fallback_from} → ${servedModel(t.meta)}` : `${servedModel(t.meta, t.model)} · ${t.meta.provider}`}</span>
+                        <span>{reply.model} · {t.meta.provider}</span>
+                        {t.usage && <span>{num(t.usage.prompt_tokens)} in / {num(t.usage.completion_tokens)} out</span>}
                         <span>{ms(t.meta.latency_ms)}</span>
                         <span>{t.meta.cache_hit ? "cached · $0.00" : money(t.meta.cost_usd)}</span>
                         {Object.keys(t.meta.pii_entities).length > 0 && <span className="accent">PII masked</span>}
@@ -244,6 +255,11 @@ export default function PlaygroundPage() {
             )}
           </div>
 
+          {demoMode && chosen && <div className="notice accent" role="status">
+            <span><strong>Fictional data only.</strong> PII detection can miss personal information. {chosen === ECHO
+              ? "Local echo stays on the gateway. Nothing is sent to Google."
+              : "Gemini sends this chat to Google, which may use submitted content to improve its products."}</span>
+          </div>}
           <form className="composer" onSubmit={onSubmit}>
             <label htmlFor="pg-input" className="sr-only">Message</label>
             <textarea id="pg-input" className="textarea" rows={1} placeholder={demoMode ? "Fictional examples only — no sensitive data" : chosen ? `Message ${chosen}…  (Enter to send, Shift+Enter for a new line)` : "No model available"}
@@ -271,7 +287,7 @@ export default function PlaygroundPage() {
               <section>
                 <h3>You sent</h3>
                 <div className="diff"><div className="message">{lastUser.content}</div></div>
-                <h3 style={{ marginTop: 12 }}>{demoMode ? "The local echo saw" : "The model saw"}</h3>
+                <h3 style={{ marginTop: 12 }}>{demoMode ? "Masked prompt" : "The model saw"}</h3>
                 <div className="diff"><div className="message"><Masked text={meta.masked_prompt} /></div></div>
                 {ents.length > 0 && (
                   <div className="row" style={{ marginTop: 10 }}>
@@ -283,7 +299,7 @@ export default function PlaygroundPage() {
                 <h3>Result</h3>
                 <dl className="facts">
                   <dt>Provider</dt><dd>{meta.provider}</dd>
-                  <dt>Model</dt><dd>{servedModel(meta, lastAssistant?.model)}{meta.fallback_from ? " (fallback)" : ""}</dd>
+                  <dt>Model</dt><dd>{result.model}{result.fallback ? " (fallback)" : ""}</dd>
                   <dt>Tokens in / out</dt><dd>{num(lastAssistant?.usage?.prompt_tokens)} / {num(lastAssistant?.usage?.completion_tokens)}</dd>
                   <dt>Cost</dt><dd>{meta.cache_hit ? "$0.00" : money(meta.cost_usd)}</dd>
                   <dt>Latency</dt><dd>{ms(meta.latency_ms)}</dd>

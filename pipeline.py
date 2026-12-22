@@ -230,6 +230,7 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
     if settings.demo_mode:
         if not user.visitor_id:
             raise GatewayError(401, "invalid_session", "A demo session is required")
+        req.max_tokens = min(req.max_tokens or 512, 512)
         if len(req.messages) > 32 or sum(len(m.content) for m in req.messages) > 4000:
             raise GatewayError(413, "input_too_large", "Demo maximum: 32 messages and 4000 characters")
         if count_tokens("\n".join(m.content for m in req.messages), "demo/echo") > 500:
@@ -346,7 +347,7 @@ def _finish(ctx: Context, *, masked_output: str, model: str, provider: str, fall
     cost = 0.0 if cache_hit else compute_cost(model, input_tokens, output_tokens, ctx.config.pricing)
     ctx.store("ok", response=masked_output, provider=provider, model=model, fallback_from=fallback_from,
               input_tokens=input_tokens, output_tokens=output_tokens, cost=cost, cache_hit=cache_hit)
-    if ctx.cache_key and not cache_hit:
+    if ctx.cache_key and not cache_hit and not fallback_from:
         store_cached_response(ctx.cache_key, model, masked_output, input_tokens + output_tokens, provider)
     finalize(ctx.usage_ids, input_tokens + output_tokens)
     return Result(
@@ -371,6 +372,7 @@ async def complete(ctx: Context) -> Result:
     t = time.perf_counter()
     try:
         routed = await route_request(ctx.model, ctx.masked_messages, ctx.config,
+                                     visitor=ctx.caller.user.quota_id or ctx.caller.user.visitor_id,
                                      temperature=ctx.req.temperature, max_tokens=ctx.req.max_tokens)
     except ModelNotFound as e:
         raise ctx.fail(404, "model_not_found", str(e))
@@ -496,6 +498,7 @@ async def start_stream(ctx: Context) -> Stream:
     t = time.perf_counter()
     try:
         route = await route_stream(ctx.model, ctx.masked_messages, ctx.config,
+                                   visitor=ctx.caller.user.quota_id or ctx.caller.user.visitor_id,
                                    temperature=ctx.req.temperature, max_tokens=ctx.req.max_tokens)
     except ModelNotFound as e:
         raise ctx.fail(404, "model_not_found", str(e))

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from random import Random
 from typing import Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlmodel import select
@@ -53,9 +53,12 @@ class DemoLogin(BaseModel):
     role: Literal["admin", "user"]
 
 
-def login(req: DemoLogin):
+def login(req: DemoLogin, request: Request):
     username = DEMO_USERS[req.role]["username"]
-    token = create_access_token({"sub": username, "jti": secrets.token_urlsafe(24)})
+    session = secrets.token_urlsafe(24)
+    # The browser identifier groups quota only; never share cached content across logins.
+    visitor = request.headers.get("x-demo-visitor", "")[:64] or session
+    token = create_access_token({"sub": username, "jti": session, "quota_id": visitor})
     return {"access_token": token, "token_type": "bearer", "username": username}
 
 

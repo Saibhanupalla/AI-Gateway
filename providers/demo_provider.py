@@ -27,7 +27,7 @@ def _reply(messages: List[LLMMessage], max_tokens) -> str:
         lines.append("No personal data was detected, so nothing was masked.")
     if any(m.role == "system" for m in messages):
         lines.append("A system prompt was applied.")
-    lines.append("This is a built-in demo model: no provider was called and the request cost $0.")
+    lines.append("This reply was generated locally by the built-in echo model, not by an AI provider.")
     text = " ".join(lines)
     if max_tokens:
         text = " ".join(text.split()[: max(1, int(max_tokens))])

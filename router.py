@@ -4,15 +4,19 @@ to the configured equivalent models on other providers, and circuit-breaks faili
 """
 import asyncio
 import logging
+import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from threading import Lock
 from typing import AsyncIterator, List, Optional
 
 import providers.anthropic_provider  # noqa: F401  (adapters self-register on import)
 import providers.demo_provider  # noqa: F401
 import providers.google_provider  # noqa: F401
 import providers.openai_provider  # noqa: F401
-from config import GatewayConfig, ProviderConfig, settings
+from config import DEMO_GEMINI, GatewayConfig, ProviderConfig, settings
 from providers import CallOptions, LLMMessage, LLMResponse, StreamChunk, get_provider
 
 logger = logging.getLogger("ai_gateway.router")
@@ -67,6 +71,33 @@ class CircuitBreaker:
 circuit_breaker = CircuitBreaker()
 
 
+class DemoGeminiQuota:
+    """One worker, like the demo DB. Reserve before dispatch, including failed calls."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.day = None
+        self.calls = Counter()
+
+    def reserve(self, visitor: str) -> bool:
+        with self.lock:
+            today = datetime.now(timezone.utc).date()
+            if today != self.day:
+                self.calls.clear()
+                self.day = today
+            try:
+                limit = int(os.getenv("DEMO_GEMINI_DAILY_LIMIT", "20"))
+            except ValueError:
+                return False
+            if self.calls[visitor] >= 10 or self.calls.total() >= limit:
+                return False
+            self.calls[visitor] += 1
+            return True
+
+
+gemini_quota = DemoGeminiQuota()
+
+
 @dataclass
 class RouteResult:
     response: LLMResponse
@@ -78,7 +109,7 @@ class RouteResult:
 def provider_api_key(pconf: ProviderConfig) -> Optional[str]:
     """Key from the provider's env var, else an active stored provider key."""
     if settings.demo_mode:
-        return None
+        return pconf.api_key if pconf.type == "google" and pconf.api_key_env == "GOOGLE_API_KEY" else None
     if pconf.api_key:
         return pconf.api_key
     from key_manager import get_active_key
@@ -89,12 +120,17 @@ def provider_available(pconf: ProviderConfig) -> bool:
     return pconf.enabled and (not pconf.requires_key or bool(provider_api_key(pconf)))
 
 
-def _candidates(model: str, config: GatewayConfig) -> list[tuple[str, ProviderConfig]]:
+def _candidates(model: str, config: GatewayConfig, visitor: Optional[str] = None) -> list[tuple[str, ProviderConfig]]:
     primary = config.provider_for_model(model)
     if settings.demo_mode:
-        if model != "demo/echo" or primary is None or primary.type != "demo":
-            raise ModelNotFound("Only demo/echo is available in the live demo")
-        return [(model, primary)]
+        echo = config.providers["demo"]
+        if model == "demo/echo":
+            return [(model, echo)]
+        if model != DEMO_GEMINI or not primary or primary.type != "google":
+            raise ModelNotFound("Model unavailable in the live demo")
+        if not visitor or circuit_breaker.is_open(primary.name) or not gemini_quota.reserve(visitor):
+            return [("demo/echo", echo)]
+        return [(model, primary), ("demo/echo", echo)]
     if primary is None:
         raise ModelNotFound(f"Model '{model}' is not configured on this gateway")
     out = [(model, primary)]
@@ -132,13 +168,14 @@ async def route_request(
     config: GatewayConfig,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    visitor: Optional[str] = None,
 ) -> RouteResult:
     """Complete a request on the model's provider, falling back to mapped equivalents.
 
     Raises ModelNotFound or AllProvidersFailed.
     """
     attempts: list = []
-    for use_model, pconf in _candidates(model, config):
+    for use_model, pconf in _candidates(model, config, visitor):
         reason = _skip_reason(pconf)
         if reason:
             attempts.append({"provider": pconf.name, "model": use_model, "ok": False, "skipped": reason})
@@ -190,11 +227,12 @@ async def route_stream(
     config: GatewayConfig,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    visitor: Optional[str] = None,
 ) -> StreamRoute:
     """Start a streamed completion. Fallback happens only until the first chunk arrives;
     after that, an error ends the stream."""
     attempts: list = []
-    for use_model, pconf in _candidates(model, config):
+    for use_model, pconf in _candidates(model, config, visitor):
         reason = _skip_reason(pconf)
         if reason:
             attempts.append({"provider": pconf.name, "model": use_model, "ok": False, "skipped": reason})

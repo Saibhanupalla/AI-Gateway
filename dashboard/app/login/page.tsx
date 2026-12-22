@@ -31,7 +31,7 @@ function DemoLogin({ next }: { next: string }) {
       <p className="muted">Admins can inspect team activity and controls. Users see their own requests. Both can try the Playground.</p>
       <div className="notice accent">
         <Info aria-hidden />
-        <span>Shared demo with fictional data. The gateway echoes prompts locally without external AI. Never enter sensitive information.</span>
+        <span>Shared demo with fictional sample traffic. Use fictional data only: PII detection can miss details. If you use Gemini, Google may use submitted content to improve its products. Local echo stays on the gateway.</span>
       </div>
       {(["admin", "user"] as const).map((role) => (
         <button key={role} type="button" className={`btn btn-block ${role === "admin" ? "btn-primary" : ""}`}

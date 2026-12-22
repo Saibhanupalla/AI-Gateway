@@ -152,7 +152,7 @@ export async function downloadCsv(path: string, filename: string) {
 
 export interface StreamHandlers {
   onDelta: (text: string) => void;
-  onDone: (gateway: GatewayMeta | null, usage: { prompt_tokens: number; completion_tokens: number } | null) => void;
+  onDone: (gateway: GatewayMeta | null, usage: { prompt_tokens: number; completion_tokens: number } | null, model?: string) => void;
   onError: (err: ApiError) => void;
 }
 
@@ -198,6 +198,7 @@ export async function streamChat(body: Record<string, unknown>, handlers: Stream
   const decoder = new TextDecoder();
   let buffer = "";
   let gateway: GatewayMeta | null = null;
+  let model: string | undefined;
   let usage: { prompt_tokens: number; completion_tokens: number } | null = null;
   try {
     for (;;) {
@@ -216,6 +217,7 @@ export async function streamChat(body: Record<string, unknown>, handlers: Stream
           return;
         }
         if (json.usage) usage = json.usage;
+        if (typeof json.model === "string" && json.model) model = json.model;
         if (json.gateway) gateway = json.gateway;
         const delta = json.choices?.[0]?.delta?.content;
         if (delta) handlers.onDelta(delta);
@@ -226,5 +228,5 @@ export async function streamChat(body: Record<string, unknown>, handlers: Stream
     handlers.onError(new ApiError("The stream was interrupted", 0, null));
     return;
   }
-  handlers.onDone(gateway, usage);
+  handlers.onDone(gateway, usage, model);
 }

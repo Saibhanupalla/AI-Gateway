@@ -15,6 +15,7 @@ import yaml
 from dotenv import load_dotenv
 
 CONFIG_PATH = os.getenv("GATEWAY_CONFIG_PATH", "gateway_config.yaml")
+DEMO_GEMINI = "gemini-3.1-flash-lite"
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -162,11 +163,18 @@ class GatewayConfig:
 def load_config(path: Optional[str] = None) -> GatewayConfig:
     """Load gateway configuration from YAML. Falls back to defaults if the file is missing."""
     if settings.demo_mode:
-        return GatewayConfig(
+        demo = GatewayConfig(
             providers={"demo": ProviderConfig("demo", requires_key=False, models=["demo/echo"])},
-            routing=RoutingConfig(default_model="demo/echo"),
+            routing=RoutingConfig(default_model="demo/echo", retry=RetryConfig(max_attempts=1),
+                                  timeout_seconds=25),
             pricing={"demo/echo": Price(0, 0)},
         )
+        # Unspecified models stay local, including requests from older echo-only clients.
+        if os.getenv("GOOGLE_API_KEY", "").strip():
+            demo.providers["google"] = ProviderConfig(
+                "google", api_key_env="GOOGLE_API_KEY", models=[DEMO_GEMINI])
+            demo.routing.fallbacks[DEMO_GEMINI] = ["demo/echo"]
+        return demo
     path = path or os.getenv("GATEWAY_CONFIG_PATH", CONFIG_PATH)
     if not os.path.exists(path):
         return GatewayConfig()

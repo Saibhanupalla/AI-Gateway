@@ -146,13 +146,13 @@ function DemoGuide({ expanded }: { expanded: boolean }) {
     <aside className="notice accent demo-guide" aria-label="Live demo">
       <FlaskConical aria-hidden />
       <div>
-        <strong>Shared demo · fictional data</strong> — Local echo only, no external AI. Never enter sensitive information.
+        <strong>Shared demo · sample traffic is fictional.</strong> Use fictional data only. Choose local echo to keep prompts off Google’s servers.
         <br />Configuration, users and keys are read-only.
         <details open={expanded}>
           <summary>What to try</summary>
           <ol>
             <li>Open the <Link href="/playground">Playground</Link>, choose “Mask personal data” and send the sample.</li>
-            <li>Compare the echo with the masked prompt in Inspector, then open Full trace to see each check.</li>
+            <li>Compare the original and masked prompts in Inspector, then open Full trace to see each check.</li>
             <li>{isAdmin
               ? <>Compare team <Link href="/requests">requests</Link> and inspect the <Link href="/guardrails">guardrails</Link>.</>
               : <>Review your <Link href="/requests">requests</Link>, then sign out and try the admin view.</>}</li>

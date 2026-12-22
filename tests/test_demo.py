@@ -13,8 +13,10 @@ def test_self_hosted_has_no_demo_login(client):
 def test_demo(tmp_path):
     untouched = tmp_path / "self-hosted.db"
     root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, DEMO_MODE="true", DATABASE_URL=f"sqlite:///{untouched}", PYTHONPATH=str(root))
+    env = dict(os.environ, DEMO_MODE="true", DATABASE_URL=f"sqlite:///{untouched}", PYTHONPATH=str(root),
+               GOOGLE_API_KEY="", GEMINI_API_KEY="", DEMO_GEMINI_DAILY_LIMIT="20")
     subprocess.run([sys.executable, __file__], cwd=tmp_path, env=env, check=True, timeout=90)
+    subprocess.run([sys.executable, __file__, "gemini"], cwd=tmp_path, env=env, check=True, timeout=90)
     assert not untouched.exists()
 
 
@@ -100,5 +102,74 @@ def _check_demo():
     assert client.post(chat, headers=other, json=req).status_code == 429
 
 
+def _check_gemini():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+    from google.genai.models import AsyncModels
+
+    from config import DEMO_GEMINI
+    from main import app
+
+    os.environ["GOOGLE_API_KEY"] = "not-a-real-key"
+    client = TestClient(app, headers={"X-Demo-Visitor": "browser-A"})
+    headers = _login(client, "user")
+    chat = "/v1/chat/completions"
+    models = client.get("/v1/models", headers=headers).json()["data"]
+    assert {m["id"] for m in models} == {"demo/echo", DEMO_GEMINI}
+    seen = []
+
+    async def fake(self, **opts):
+        seen.append(opts)
+        assert "alex@example.org" not in str(opts)
+        assert opts["config"].max_output_tokens == 512
+        if len(seen) == 1:
+            raise RuntimeError("simulated provider quota")
+        return SimpleNamespace(text="Sample answer", usage_metadata=SimpleNamespace(
+            prompt_token_count=11, candidates_token_count=2))
+
+    async def stream(self, **opts):
+        response = await fake(self, **opts)
+
+        async def chunks():
+            yield response
+
+        return chunks()
+
+    def send(i, streaming=False):
+        return client.post(chat, headers=headers, json={
+            "model": DEMO_GEMINI, "stream": streaming, "max_tokens": 8192,
+            "messages": [{"role": "user", "content": f"Contact alex@example.org re {i}"}],
+        })
+
+    with patch.object(AsyncModels, "generate_content", fake), \
+            patch.object(AsyncModels, "generate_content_stream", stream):
+        local = client.post(chat, headers=headers, json={
+            "model": "demo/echo", "messages": [{"role": "user", "content": "Local only"}],
+        })
+        assert local.json()["model"] == "demo/echo" and not seen
+        fallback = send(0, True).text
+        assert "demo/echo" in fallback and f'"fallback_from":"{DEMO_GEMINI}"' in fallback
+        assert len(seen) == 1
+        result = send(0).json()
+        assert result["model"] == DEMO_GEMINI and result["usage"]["total_tokens"] == 13
+        assert send(0).json()["model"] == DEMO_GEMINI and len(seen) == 2
+        assert "Sample answer" in send(1, True).text
+        for i in range(2, 9):
+            assert send(i).json()["gateway"]["provider"] == "google"
+        assert len(seen) == 10
+        headers = _login(client, "admin")
+        assert send(10).json()["gateway"]["fallback_from"] == DEMO_GEMINI
+        client.headers["X-Demo-Visitor"] = "browser-B"
+        headers = _login(client, "user")
+        os.environ["DEMO_GEMINI_DAILY_LIMIT"] = "10"
+        assert send(11).json()["model"] == "demo/echo"
+        assert len(seen) == 10
+
+
 if __name__ == "__main__":
-    _check_demo()
+    if "gemini" in sys.argv:
+        _check_gemini()
+    else:
+        _check_demo()

@@ -31,6 +31,7 @@ class User(BaseModel):
     role: str
     department: Optional[str] = None
     visitor_id: Optional[str] = Field(default=None, exclude=True)
+    quota_id: Optional[str] = Field(default=None, exclude=True)
 
 
 class UserInDB(User):
@@ -203,7 +204,8 @@ def user_from_jwt(token: str) -> User:
     visitor = payload.get("jti") if settings.demo_mode else None
     if settings.demo_mode and not visitor:
         raise _credentials_exception()
-    return User(**user.model_dump(exclude={"hashed_password"}), visitor_id=visitor)
+    return User(**user.model_dump(exclude={"hashed_password"}), visitor_id=visitor,
+                quota_id=payload.get("quota_id") if visitor else None)
 
 
 async def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> User:

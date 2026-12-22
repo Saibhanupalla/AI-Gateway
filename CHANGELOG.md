@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-22 — Optional Gemini demo
+
+- Prefer Gemini 3.1 Flash-Lite in Playground when configured on the backend.
+  Show the responding model, local fallback and Google data-use notice.
+- Limit Gemini attempts per browser and across the single demo worker.
+  Keep echo selectable and avoid caching fallback replies as Gemini answers.
+
 ## 2026-12-22 — V2 M4: echo-only demo preparation
 
 - Routed dashboard requests through `/api/gateway` on Vercel. Verified login
