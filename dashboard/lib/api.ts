@@ -1,29 +1,15 @@
 /**
  * API client for the AI Gateway backend.
  *
- * The backend URL is read at runtime from /api/config (API_URL on the dashboard server), so one
- * built image works against any backend. A 401 on an authenticated call ends the session and
+ * The same-origin proxy resolves API_URL on the server. A 401 ends the session and
  * sends the user to /login with a "session expired" notice.
  */
 
 const TOKEN_KEY = "gw_token";
 const VISITOR_KEY = "gw_visitor";
 
-let baseUrl: string | null = null;
-let basePromise: Promise<string> | null = null;
-
 export function apiBase(): Promise<string> {
-  if (baseUrl) return Promise.resolve(baseUrl);
-  if (!basePromise) {
-    basePromise = fetch("/api/config", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : {}))
-      .catch(() => ({}))
-      .then((cfg: { apiUrl?: string }) => {
-        baseUrl = (cfg.apiUrl || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
-        return baseUrl;
-      });
-  }
-  return basePromise;
+  return Promise.resolve(`${window.location.origin}/api/gateway`);
 }
 
 export function getToken(): string | null {

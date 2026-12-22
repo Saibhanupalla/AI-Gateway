@@ -5,12 +5,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## 2026-12-22 — V2 M4: echo-only demo preparation
 
+- Routed dashboard requests through `/api/gateway` on Vercel. Verified login
+  and Playground streaming with direct browser requests to Render blocked.
+  Startup stops after 10 checks or 90 seconds, with a manual retry option.
 - Added one-click demo roles, a guided Playground, cold-start retry and 500 fictional requests.
 - Isolated demo storage and quotas from the normal gateway. Demo requests use
   local echo only; visitors cannot edit shared configuration or issue keys.
 - Added a Docker Space template and Vercel instructions. Built the allowlisted
   Linux/amd64 image and verified readiness, both roles, echo-only model listing,
-  streaming and masking in the container. Public hosting is pending.
+  streaming and masking in the container. Hosted on Render and Vercel.
 - Added a free Render Blueprint and tested both roles at 512 MiB and 0.1 CPU
   locally. This is a smoke test, not a concurrency benchmark.
 

@@ -8,11 +8,11 @@ test("demo login sends only the role and stores the returned session", async (t)
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
   };
-  Object.defineProperty(globalThis, "window", { value: { localStorage }, configurable: true });
+  const location = { origin: "https://dashboard.example" };
+  Object.defineProperty(globalThis, "window", { value: { localStorage, location }, configurable: true });
   t.after(() => { Reflect.deleteProperty(globalThis, "window"); });
   const requests: Request[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    if (url === "/api/config") return Response.json({ apiUrl: "https://gateway.invalid" });
     requests.push(new Request(url, init));
     return Response.json({ access_token: `session-${requests.length}`, token_type: "bearer", username: "demo" });
   });
@@ -20,7 +20,7 @@ test("demo login sends only the role and stores the returned session", async (t)
   for (const role of ["admin", "user"] as const) {
     await demoLogin(role);
     const request = requests.at(-1)!;
-    assert.equal(request.url, "https://gateway.invalid/demo/login");
+    assert.equal(request.url, "https://dashboard.example/api/gateway/demo/login");
     assert.equal(request.method, "POST");
     assert.equal(request.headers.get("Content-Type"), "application/json");
     assert.equal(request.headers.has("Authorization"), false);

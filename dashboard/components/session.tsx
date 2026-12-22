@@ -2,7 +2,7 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, ReactNode, useCallback, useContext, useEffect, useState } from "react";
-import { api, apiBase, clearToken, getToken } from "@/lib/api";
+import { api, clearToken, getToken } from "@/lib/api";
 import type { Me } from "@/lib/types";
 
 /* ─── Theme ─────────────────────────────────────────────────────────────── */
@@ -26,60 +26,86 @@ interface Health {
 const HealthCtx = createContext<Health>({ demoMode: false });
 export const useHealth = () => useContext(HealthCtx);
 
+const MAX_CHECKS = 10;
+
 export function BackendGate({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<Health | null>(null);
-  const [slow, setSlow] = useState(false);
+  const [attempt, setAttempt] = useState(1);
+  const [failure, setFailure] = useState("");
 
   useEffect(() => {
-    let alive = true;
+    const lifetime = new AbortController();
     let timer: number;
-    const started = Date.now();
-    const ping = async () => {
+    const stop = (message: string) => {
+      lifetime.abort();
+      window.clearTimeout(deadline);
+      window.clearTimeout(timer);
+      setFailure(message);
+    };
+    const timeoutMessage = "The gateway hasn’t responded yet. It may still be starting. Try again in a moment.";
+    const deadline = window.setTimeout(() => stop(timeoutMessage), 90000);
+    const ping = async (count: number) => {
+      const ctrl = new AbortController();
+      const abort = window.setTimeout(() => ctrl.abort(), 12000);
+      const cancel = () => ctrl.abort();
+      lifetime.signal.addEventListener("abort", cancel);
+      let message = timeoutMessage;
       try {
-        const base = await apiBase();
-        const ctrl = new AbortController();
-        const abort = window.setTimeout(() => ctrl.abort(), 8000);
-        const res = await fetch(`${base}/health`, { signal: ctrl.signal, cache: "no-store" });
-        window.clearTimeout(abort);
-        if (!res.ok) throw new Error(String(res.status));
+        const res = await fetch("/api/gateway/health", { signal: ctrl.signal, cache: "no-store" });
+        if (!res.ok) {
+          message = `The gateway returned HTTP ${res.status}. Please try again shortly.`;
+          throw new Error(message);
+        }
         const body = await res.json();
-        if (alive) setHealth({ demoMode: !!body.demo_mode });
+        if (body.status !== "healthy") throw new Error("Not ready");
+        window.clearTimeout(deadline);
+        if (!lifetime.signal.aborted) setHealth({ demoMode: !!body.demo_mode });
       } catch {
-        if (!alive) return;
-        if (Date.now() - started > 1500) setSlow(true);
-        timer = window.setTimeout(ping, 3000);
+        if (lifetime.signal.aborted) return;
+        if (!navigator.onLine) return stop("You’re offline. Reconnect to the internet, then retry.");
+        if (count >= MAX_CHECKS) {
+          return stop(message === timeoutMessage && !ctrl.signal.aborted
+            ? "The connection failed. Check your network or browser content settings, then retry."
+            : message);
+        }
+        timer = window.setTimeout(() => {
+          setAttempt(count + 1);
+          ping(count + 1);
+        }, Math.min(1000 * 2 ** count, 10000));
+      } finally {
+        window.clearTimeout(abort);
+        lifetime.signal.removeEventListener("abort", cancel);
       }
     };
-    const slowTimer = window.setTimeout(() => alive && setSlow(true), 1500);
-    ping();
+    ping(1);
     return () => {
-      alive = false;
+      lifetime.abort();
       window.clearTimeout(timer);
-      window.clearTimeout(slowTimer);
+      window.clearTimeout(deadline);
     };
   }, []);
 
-  if (!health) {
-    return slow ? <WakeScreen /> : <div className="center-screen" aria-busy="true" />;
-  }
+  if (!health) return <WakeScreen attempt={attempt} failure={failure} />;
   return <HealthCtx.Provider value={health}>{children}</HealthCtx.Provider>;
 }
 
-function WakeScreen() {
+function WakeScreen({ attempt, failure }: { attempt: number; failure: string }) {
   return (
     <main className="center-screen">
       <div className="wake" role="status" aria-live="polite">
         <BrandMark size={34} />
-        <h1 style={{ fontSize: 22, letterSpacing: "-0.02em" }}>Waking the gateway up</h1>
-        <p className="muted">
-          The live demo can take about a minute to start after being idle.
-          We’ll keep retrying automatically.
-        </p>
-        <div className="wake-bar" aria-hidden />
+        <h1 style={{ fontSize: 22, letterSpacing: "-0.02em" }}>
+          {failure ? "Couldn’t connect" : attempt === 1 ? "Connecting to AI Gateway" : "Starting the gateway"}
+        </h1>
+        <p className="muted">{failure || "The first visit after a break can take about a minute. This page opens automatically when ready."}</p>
+        {!failure && <>
+          <div className="wake-bar" aria-hidden />
+          <p className="muted mono">Connection check {attempt} of {MAX_CHECKS}</p>
+        </>}
         <button className="btn" type="button" onClick={() => window.location.reload()}>Retry now</button>
         <p className="muted" style={{ fontSize: 13 }}>
           Meanwhile:{" "}
-          <a href="https://github.com/Saibhanupalla/AI-Gateway-Python#readme" target="_blank" rel="noreferrer">
+          <a href="https://github.com/Saibhanupalla/AI-Gateway#readme" target="_blank" rel="noreferrer">
             read how it works in the README
           </a>
           .
@@ -118,7 +144,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       router.replace(`/login?next=${encodeURIComponent(pathname)}`);
       return;
     }
-    api<Me>("/users/me/").then(setMe).catch(() => {
+    api<Me>("/users/me").then(setMe).catch(() => {
       clearToken();
       router.replace("/login");
     });
