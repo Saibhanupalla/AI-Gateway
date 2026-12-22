@@ -380,10 +380,39 @@ dialog.modal[open] { animation: pop 160ms ease-out; }
 }
 .notice svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .notice.accent { background: var(--accent-wash); border-color: var(--accent-line); }
-.demo-guide { max-width: 1240px; margin: 0 auto 16px; }
-.demo-guide summary { margin-top: 6px; cursor: pointer; font-weight: 600; }
-.demo-guide ol { margin: 6px 0 0; padding-left: 20px; line-height: 1.7; }
-.demo-guide a { text-decoration: underline; text-underline-offset: 2px; }
+.demo-guide { max-width: 1240px; margin: 0 auto 16px; flex-wrap: wrap; }
+.demo-guide > div { flex: 1 1 min(360px, calc(100% - 26px)); }
+.tour-launch { align-self: center; margin-left: auto; }
+.tour-track { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.tour-track button {
+  position: relative; background: none; border: 0; border-top: 3px solid var(--line);
+  padding: 8px 0; font: 12px var(--font-mono); color: var(--muted); cursor: pointer;
+}
+.tour-track .reached { border-color: var(--accent); }
+.tour-track [aria-current] { color: var(--accent-ink); font-weight: 600; }
+.tour-scene { display: grid; align-content: start; gap: 12px; min-height: 264px; line-height: 1.55; }
+.tour-scene h3 { font-size: 19px; letter-spacing: -.03em; }
+.tour-scene p { color: var(--ink-2); font-size: 14px; }
+.tour-example {
+  display: grid; gap: 4px; background: var(--panel-2); border: 1px solid var(--line);
+  padding: 14px; border-radius: var(--radius); overflow-wrap: anywhere; font-size: 14px;
+}
+.tour-example small { color: var(--muted); }
+.tour-example small:not(:first-child) { margin-top: 8px; }
+.tour-controls { padding-top: 12px; border-top: 1px solid var(--line); }
+.tour-controls button:first-child { margin-right: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .tour-scene > * { animation: pop .35s ease-out backwards; }
+  .tour-scene > :nth-child(2) { animation-delay: .12s; }
+  .tour-scene > :nth-child(n+3) { animation-delay: .25s; }
+  .tour-example .chip { display: inline-block; animation: pop .5s .65s backwards; }
+  .tour-track [aria-current]::before {
+    content: ""; position: absolute; inset: -3px 0 auto; height: 3px; background: var(--accent);
+    transform-origin: left; animation: tour-route .55s ease-out;
+  }
+  .tour-track [aria-current] { border-color: var(--line); }
+}
+@keyframes tour-route { from { transform: scaleX(0); } }
 .notice.bad { border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
 
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: min(380px, calc(100vw - 32px)); }

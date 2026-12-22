@@ -3,6 +3,11 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-22 — Live dashboard walkthrough
+
+- Follow a fictional local echo request through actual access checks, masking
+  and the full request trace. Pause, step through or replay without resending.
+
 ## 2026-12-22 — Optional Gemini demo
 
 - Prefer Gemini 3.1 Flash-Lite in Playground when configured on the backend.
