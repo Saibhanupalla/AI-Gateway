@@ -32,6 +32,8 @@ def _unauthorized(detail: str) -> HTTPException:
 
 def caller_for_token(token: str, request: Optional[Request] = None) -> Caller:
     if token.startswith(api_keys.KEY_PREFIX):
+        if settings.demo_mode:
+            raise _unauthorized("Use a demo session token")
         key = api_keys.lookup(token)
         if key is None:
             raise _unauthorized("Invalid, revoked or expired API key")
@@ -47,9 +49,7 @@ def caller_for_token(token: str, request: Optional[Request] = None) -> Caller:
             raise _unauthorized("The owner of this API key is disabled")
         return Caller(user=User(**user.model_dump(exclude={"hashed_password"})), api_key_id=key.id,
                       allowed_models=api_keys.allowed_models(key))
-    user = user_from_jwt(token)
-    visitor = request.headers.get("X-Demo-Visitor") if (request is not None and settings.demo_mode) else None
-    return Caller(user=user, visitor_id=visitor)
+    return Caller(user=user_from_jwt(token))
 
 
 async def get_caller(request: Request,

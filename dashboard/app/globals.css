@@ -380,6 +380,10 @@ dialog.modal[open] { animation: pop 160ms ease-out; }
 }
 .notice svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .notice.accent { background: var(--accent-wash); border-color: var(--accent-line); }
+.demo-guide { max-width: 1240px; margin: 0 auto 16px; }
+.demo-guide summary { margin-top: 6px; cursor: pointer; font-weight: 600; }
+.demo-guide ol { margin: 6px 0 0; padding-left: 20px; line-height: 1.7; }
+.demo-guide a { text-decoration: underline; text-underline-offset: 2px; }
 .notice.bad { border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
 
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: min(380px, calc(100vw - 32px)); }
@@ -509,7 +513,8 @@ dialog.modal[open] { animation: pop 160ms ease-out; }
 
 .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
 .preset { text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
-.preset:hover { border-color: var(--ink); }
+.preset:enabled:hover { border-color: var(--ink); }
+.preset:disabled { opacity: 0.6; cursor: not-allowed; }
 .preset strong { font-weight: 600; }
 .preset span { color: var(--muted); font-size: 12.5px; }
 

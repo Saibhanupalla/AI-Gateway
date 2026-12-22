@@ -4,7 +4,7 @@ import { Code2, Eraser, Send, Square } from "lucide-react";
 import Link from "next/link";
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Masked } from "@/components/masked";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { Timeline } from "@/components/trace";
 import { CodeBlock, Dialog, Field, Segmented } from "@/components/ui";
@@ -25,6 +25,11 @@ const SUGGESTIONS = [
   { label: "Mask personal data", text: "Draft a short reply to Jane Cooper (jane.cooper@acme.io, +1 415 555 0134) confirming her refund." },
   { label: "Summarise", text: "Summarise in two sentences why an LLM gateway is useful for a team." },
   { label: "Card number", text: "My card 4111 1111 1111 1111 was charged twice. Which details should I send support?" },
+];
+
+const DEMO_SUGGESTIONS = [
+  { label: "Mask personal data", text: "Contact Jane Cooper at jane@example.com or +1 415 555 0134." },
+  { label: "Simple echo", text: "Hello from the gateway!" },
 ];
 
 function snippet(lang: string, base: string, model: string, prompt: string, key?: ApiKeyRow) {
@@ -74,7 +79,8 @@ function explain(err: ApiError): string {
 
 export default function PlaygroundPage() {
   const { bumpUsage } = useSession();
-  const { data: models } = useApi<{ data: Model[] }>("/v1/models");
+  const { demoMode } = useHealth();
+  const { data: models, error, reload, loading } = useApi<{ data: Model[] }>("/v1/models");
   const [model, setModel] = useState("");
   const [system, setSystem] = useState("");
   const [temperature, setTemperature] = useState(0.7);
@@ -90,10 +96,11 @@ export default function PlaygroundPage() {
 
   const { data: keys } = useApi<ApiKeyRow[]>(codeOpen ? "/keys" : null);
   const [keyId, setKeyId] = useState("");
-  const list = [...(models?.data ?? [])].sort((a, b) => Number(b.available) - Number(a.available));
+  const list = (models?.data ?? []).filter((m) => !demoMode || m.id === "demo/echo")
+    .sort((a, b) => Number(b.available) - Number(a.available));
+  const chosen = model || list.find((m) => m.default && m.available)?.id || list.find((m) => m.available)?.id || "";
   const activeKeys = (keys ?? []).filter((k) => k.status === "active" && (!k.allowed_models || !chosen || k.allowed_models.includes(chosen)));
   const selectedKey = activeKeys.find((k) => String(k.id) === keyId) ?? activeKeys[0];
-  const chosen = model || list.find((m) => m.default && m.available)?.id || list.find((m) => m.available)?.id || "";
   const chosenModel = list.find((m) => m.id === chosen);
 
   useEffect(() => {
@@ -151,22 +158,32 @@ export default function PlaygroundPage() {
     <div className="page">
       <PageHead
         title="Playground"
-        sub="Talk to any configured model through the full gateway pipeline and see exactly what it did."
+        sub={demoMode ? "Send a fictional example and inspect how the gateway masks it before the local echo."
+          : "Talk to any configured model through the full gateway pipeline and see exactly what it did."}
         actions={
           <>
             <button type="button" className="btn" onClick={() => setTurns([])} disabled={!turns.length || streaming}>
               <Eraser aria-hidden /> Clear
             </button>
-            <button type="button" className="btn" onClick={() => setCodeOpen(true)}>
+            {!demoMode && <button type="button" className="btn" onClick={() => setCodeOpen(true)}>
               <Code2 aria-hidden /> Copy as code
-            </button>
+            </button>}
           </>
         }
       />
 
       <div className="playground">
         <section className="panel chat" aria-label="Chat">
-          <div className="chat-controls">
+          {demoMode ? (
+            <div className="notice">
+              {chosen ? "demo/echo · No external AI" : loading ? "Loading local echo…" : (
+                <>
+                  <span role="alert">{error?.message || "Local echo is unavailable."}</span>
+                  <button className="btn btn-sm" type="button" onClick={reload}>Retry</button>
+                </>
+              )}
+            </div>
+          ) : <div className="chat-controls">
             <Field label="Model" htmlFor="pg-model" className="model">
               <select id="pg-model" className="select mono" value={chosen} onChange={(e) => setModel(e.target.value)} disabled={!list.length}>
                 {!list.length && <option>Loading models…</option>}
@@ -190,15 +207,16 @@ export default function PlaygroundPage() {
               <textarea id="pg-system" className="textarea" style={{ marginTop: 8, minHeight: 64 }} placeholder="You are a concise assistant…"
                 value={system} onChange={(e) => setSystem(e.target.value)} />
             </details>
-          </div>
+          </div>}
 
           <div className="chat-log" ref={log} aria-live="polite" aria-busy={streaming}>
             {turns.length === 0 ? (
               <div className="empty" style={{ margin: "auto" }}>
                 <h3>Send a prompt to see the pipeline work</h3>
-                <p>Include a name, email or card number: the gateway masks it before the model sees it, then restores it in the reply for you.</p>
+                <p>{demoMode ? "Choose a sample below, then press Send. Don’t enter personal or sensitive information."
+                  : "Include a name, email or card number: the gateway masks it before the model sees it, then restores it in the reply for you."}</p>
                 <div className="row" style={{ justifyContent: "center", marginTop: 4 }}>
-                  {SUGGESTIONS.map((s) => (
+                  {(demoMode ? DEMO_SUGGESTIONS : SUGGESTIONS).map((s) => (
                     <button key={s.label} type="button" className="btn btn-sm" onClick={() => setInput(s.text)}>{s.label}</button>
                   ))}
                 </div>
@@ -228,7 +246,7 @@ export default function PlaygroundPage() {
 
           <form className="composer" onSubmit={onSubmit}>
             <label htmlFor="pg-input" className="sr-only">Message</label>
-            <textarea id="pg-input" className="textarea" rows={1} placeholder={chosen ? `Message ${chosen}…  (Enter to send, Shift+Enter for a new line)` : "No model available"}
+            <textarea id="pg-input" className="textarea" rows={1} placeholder={demoMode ? "Fictional examples only — no sensitive data" : chosen ? `Message ${chosen}…  (Enter to send, Shift+Enter for a new line)` : "No model available"}
               value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={onKey} disabled={!chosen} />
             {streaming ? (
               <button type="button" className="btn btn-icon" onClick={() => abort.current?.abort()} aria-label="Stop generating"><Square aria-hidden /></button>
@@ -241,7 +259,7 @@ export default function PlaygroundPage() {
         <aside className="panel inspector" aria-label="Inspector">
           <section>
             <h3>Inspector <span className="badge">{meta ? "last reply" : "waiting"}</span></h3>
-            {!meta && <p className="muted" style={{ fontSize: 13 }}>After a reply, this shows what left the gateway, which checks ran and what it cost.</p>}
+            {!meta && <p className="muted" style={{ fontSize: 13 }}>{demoMode ? "After a reply, compare the original and masked prompts and see which checks ran." : "After a reply, this shows what left the gateway, which checks ran and what it cost."}</p>}
             {chosenModel?.pricing && (
               <p className="muted mono" style={{ fontSize: 12 }}>
                 {chosen}: ${chosenModel.pricing.input_per_1m}/M in · ${chosenModel.pricing.output_per_1m}/M out
@@ -253,7 +271,7 @@ export default function PlaygroundPage() {
               <section>
                 <h3>You sent</h3>
                 <div className="diff"><div className="message">{lastUser.content}</div></div>
-                <h3 style={{ marginTop: 12 }}>The model saw</h3>
+                <h3 style={{ marginTop: 12 }}>{demoMode ? "The local echo saw" : "The model saw"}</h3>
                 <div className="diff"><div className="message"><Masked text={meta.masked_prompt} /></div></div>
                 {ents.length > 0 && (
                   <div className="row" style={{ marginTop: 10 }}>

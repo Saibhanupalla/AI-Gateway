@@ -12,7 +12,7 @@ import providers.anthropic_provider  # noqa: F401  (adapters self-register on im
 import providers.demo_provider  # noqa: F401
 import providers.google_provider  # noqa: F401
 import providers.openai_provider  # noqa: F401
-from config import GatewayConfig, ProviderConfig
+from config import GatewayConfig, ProviderConfig, settings
 from providers import CallOptions, LLMMessage, LLMResponse, StreamChunk, get_provider
 
 logger = logging.getLogger("ai_gateway.router")
@@ -77,6 +77,8 @@ class RouteResult:
 
 def provider_api_key(pconf: ProviderConfig) -> Optional[str]:
     """Key from the provider's env var, else an active stored provider key."""
+    if settings.demo_mode:
+        return None
     if pconf.api_key:
         return pconf.api_key
     from key_manager import get_active_key
@@ -89,6 +91,10 @@ def provider_available(pconf: ProviderConfig) -> bool:
 
 def _candidates(model: str, config: GatewayConfig) -> list[tuple[str, ProviderConfig]]:
     primary = config.provider_for_model(model)
+    if settings.demo_mode:
+        if model != "demo/echo" or primary is None or primary.type != "demo":
+            raise ModelNotFound("Only demo/echo is available in the live demo")
+        return [(model, primary)]
     if primary is None:
         raise ModelNotFound(f"Model '{model}' is not configured on this gateway")
     out = [(model, primary)]

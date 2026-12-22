@@ -2,7 +2,7 @@
 
 import { Pencil, Plus, Trash2, Waypoints } from "lucide-react";
 import { FormEvent, useState } from "react";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { ConfirmDialog, Dialog, EmptyState, ErrorState, Field, Switch, TableSkeleton, useToast } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
@@ -84,6 +84,7 @@ function PolicyDialog({ initial, onClose, onSaved }: { initial: Draft; onClose: 
 
 export default function PoliciesPage() {
   const { isAdmin } = useSession();
+  const { demoMode } = useHealth();
   const toast = useToast();
   const { data, error, reload } = useApi<PolicyRow[]>(isAdmin ? "/admin/policies" : null);
   const [editing, setEditing] = useState<Draft | null>(null);
@@ -115,7 +116,7 @@ export default function PoliciesPage() {
   return (
     <div className="page">
       <PageHead title="Policies" sub="Decide who may send prompts at all, by role or department."
-        actions={<button type="button" className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> New policy</button>} />
+        actions={<button type="button" disabled={demoMode} className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> New policy</button>} />
       <section className="panel" aria-label="Policies">
         {error && !data ? (
           <ErrorState error={error} onRetry={reload} />
@@ -123,7 +124,7 @@ export default function PoliciesPage() {
           <TableSkeleton rows={3} cols={5} />
         ) : data.length === 0 ? (
           <EmptyState icon={<Waypoints aria-hidden />} title="No policies"
-            action={<button type="button" className="btn" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> Add a policy</button>}>
+            action={!demoMode && <button type="button" className="btn" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> Add a policy</button>}>
             Everyone with an account or key can send prompts. Add a deny rule to shut a role or department out.
           </EmptyState>
         ) : (
@@ -144,14 +145,14 @@ export default function PoliciesPage() {
                     <td data-label="Effect"><span className={`badge ${p.effect === "deny" ? "bad" : "ok"}`}>{p.effect}</span></td>
                     <td data-label="Who">{who(p)}</td>
                     <td data-label="Resource · action" className="mono">{p.resource || "*"} · {p.action || "*"}</td>
-                    <td data-label="Active"><Switch checked={p.is_active} onChange={(v) => toggle(p, v)} label={`Policy ${p.id} active`} /></td>
+                    <td data-label="Active"><Switch disabled={demoMode} checked={p.is_active} onChange={(v) => toggle(p, v)} label={`Policy ${p.id} active`} /></td>
                     <td data-label="" className="num">
                       <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit policy ${p.id}`}
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit policy ${p.id}`}
                           onClick={() => setEditing({ id: p.id, effect: p.effect, resource: p.resource ?? "", action: p.action ?? "", target_role: p.target_role ?? "", target_department: p.target_department ?? "", is_active: p.is_active })}>
                           <Pencil aria-hidden />
                         </button>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete policy ${p.id}`} onClick={() => setDeleting(p)}><Trash2 aria-hidden /></button>
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete policy ${p.id}`} onClick={() => setDeleting(p)}><Trash2 aria-hidden /></button>
                       </span>
                     </td>
                   </tr>

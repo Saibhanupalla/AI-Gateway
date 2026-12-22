@@ -81,6 +81,10 @@ REDACTABLE: dict[str, Callable[[dict], list[str]]] = {
 
 
 def _redact(text: str, check_type: str, config: dict) -> str:
+    if check_type == "prohibited_topics":
+        # One pass: later topics must not repeatedly expand the replacement label.
+        patterns = _topic_patterns(config)
+        return re.sub("|".join(patterns), REDACTION, text, flags=re.IGNORECASE) if patterns else text
     for pattern in REDACTABLE[check_type](config):
         text = re.sub(pattern, REDACTION, text, flags=re.IGNORECASE)
     return text

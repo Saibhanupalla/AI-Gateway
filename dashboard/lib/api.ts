@@ -138,6 +138,14 @@ export async function login(username: string, password: string) {
   return data;
 }
 
+export async function demoLogin(role: "admin" | "user") {
+  const data = await api<{ access_token: string; token_type: string; username: string }>("/demo/login", {
+    method: "POST", body: { role }, auth: false, signal: AbortSignal.timeout(15000),
+  });
+  if (!data?.access_token) throw new Error("Missing demo token");
+  setToken(data.access_token);
+}
+
 export async function createFirstAdmin(username: string, password: string) {
   const data = await api<{ access_token: string }>("/setup", { method: "POST", body: { username, password }, auth: false });
   setToken(data.access_token);

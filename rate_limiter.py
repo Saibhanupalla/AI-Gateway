@@ -65,6 +65,9 @@ def _window_usage(session, rule: RateLimit, username: Optional[str] = None) -> t
     )
     if rule.scope == "user":
         query = query.where(RateLimitUsage.username == rule.target)
+    elif rule.scope == "visitor":
+        # In the demo the subject is the signed session id, not the shared account name.
+        query = query.where(RateLimitUsage.username == username)
     elif rule.scope == "key":
         query = query.where(RateLimitUsage.api_key_id == int(rule.target or 0))
     elif username is not None:
@@ -88,7 +91,8 @@ def reserve(username: str, department: Optional[str] = None,
         try:
             rules = [r for r in _active_rules(session) if _applies(r, username, department, api_key_id)]
             for rule in rules:
-                total_tokens, total_requests = _window_usage(session, rule)
+                subject = username if rule.scope == "visitor" else None
+                total_tokens, total_requests = _window_usage(session, rule, subject)
                 if rule.max_tokens and total_tokens >= rule.max_tokens:
                     raise RateLimitExceeded(
                         f"Token limit exceeded ({total_tokens}/{rule.max_tokens}) for {_describe(rule)}",
@@ -135,7 +139,7 @@ def get_limit_status(username: str, department: Optional[str] = None,
         for rule in _active_rules(session):
             if not _applies(rule, username, department, api_key_id):
                 continue
-            used_tokens, used_requests = _window_usage(session, rule)
+            used_tokens, used_requests = _window_usage(session, rule, username if rule.scope == "visitor" else None)
             own_tokens, own_requests = _window_usage(session, rule, username)
             status.append({
                 "id": rule.id,

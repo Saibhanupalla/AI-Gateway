@@ -72,10 +72,11 @@ function WakeScreen() {
         <BrandMark size={34} />
         <h1 style={{ fontSize: 22, letterSpacing: "-0.02em" }}>Waking the gateway up</h1>
         <p className="muted">
-          The live demo runs on a free server that sleeps when nobody is using it. It takes about a minute to start;
-          this page continues on its own.
+          The live demo can take about a minute to start after being idle.
+          We’ll keep retrying automatically.
         </p>
         <div className="wake-bar" aria-hidden />
+        <button className="btn" type="button" onClick={() => window.location.reload()}>Retry now</button>
         <p className="muted" style={{ fontSize: 13 }}>
           Meanwhile:{" "}
           <a href="https://github.com/Saibhanupalla/AI-Gateway-Python#readme" target="_blank" rel="noreferrer">

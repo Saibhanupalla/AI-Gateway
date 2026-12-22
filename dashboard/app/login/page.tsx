@@ -3,12 +3,49 @@
 import { Info } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { FormEvent, Suspense, useEffect, useState } from "react";
-import { BrandMark } from "@/components/session";
+import { BrandMark, useHealth } from "@/components/session";
 import { Field } from "@/components/ui";
-import { api, ApiError, getToken, login } from "@/lib/api";
+import { api, ApiError, demoLogin, getToken, login } from "@/lib/api";
 import { safeNext } from "@/lib/redirect";
 
+function DemoLogin({ next }: { next: string }) {
+  const router = useRouter();
+  const [pending, setPending] = useState<"admin" | "user" | null>(null);
+  const [error, setError] = useState("");
+
+  async function enter(role: "admin" | "user") {
+    setError("");
+    setPending(role);
+    try {
+      await demoLogin(role);
+      router.replace(next);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "The gateway may still be waking up. Try again in a moment.");
+      setPending(null);
+    }
+  }
+
+  return (
+    <div className="stack">
+      <h1>Explore the live demo</h1>
+      <p className="muted">Admins can inspect team activity and controls. Users see their own requests. Both can try the Playground.</p>
+      <div className="notice accent">
+        <Info aria-hidden />
+        <span>Shared demo with fictional data. The gateway echoes prompts locally without external AI. Never enter sensitive information.</span>
+      </div>
+      {(["admin", "user"] as const).map((role) => (
+        <button key={role} type="button" className={`btn btn-block ${role === "admin" ? "btn-primary" : ""}`}
+          disabled={!!pending} onClick={() => enter(role)}>
+          {pending === role ? "Signing in…" : `Try as ${role}`}
+        </button>
+      ))}
+      {error && <p className="error-text" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 function LoginForm() {
+  const { demoMode } = useHealth();
   const router = useRouter();
   const params = useSearchParams();
   const next = safeNext(params.get("next"), typeof window === "undefined" ? "http://localhost" : window.location.origin);
@@ -22,10 +59,11 @@ function LoginForm() {
       router.replace(next);
       return;
     }
+    if (demoMode) return;
     api<{ needs_setup: boolean }>("/setup/status", { auth: false })
       .then((s) => s.needs_setup && router.replace("/setup"))
       .catch(() => {});
-  }, [router, next]);
+  }, [router, next, demoMode]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -47,15 +85,17 @@ function LoginForm() {
           <BrandMark size={30} />
           <span className="brand-name">Gateway</span>
         </div>
-        <h1>Sign in</h1>
-        <p className="muted" style={{ marginTop: 4, marginBottom: 20 }}>Use the account your gateway admin gave you.</p>
+        {!demoMode && <>
+          <h1>Sign in</h1>
+          <p className="muted" style={{ marginTop: 4, marginBottom: 20 }}>Use the account your gateway admin gave you.</p>
+        </>}
         {params.get("expired") && (
           <div className="notice" role="status" style={{ marginBottom: 16 }}>
             <Info aria-hidden />
             <span>Your session expired. Sign in again to continue where you left off.</span>
           </div>
         )}
-        <form className="stack" onSubmit={submit} noValidate>
+        {demoMode ? <DemoLogin next={next} /> : <form className="stack" onSubmit={submit} noValidate>
           <Field label="Username" htmlFor="username">
             <input id="username" className="input" autoComplete="username" required autoFocus value={username}
               onChange={(e) => setUsername(e.target.value)} aria-invalid={!!error} />
@@ -68,8 +108,8 @@ function LoginForm() {
           <button type="submit" className="btn btn-primary btn-block" disabled={busy || !username || !password} style={{ height: 40 }}>
             {busy ? "Signing in…" : "Sign in"}
           </button>
-        </form>
-        <p className="auth-foot">Self-hosted AI Gateway · your prompts stay on your server</p>
+        </form>}
+        {!demoMode && <p className="auth-foot">Self-hosted AI Gateway · your prompts stay on your server</p>}
       </div>
     </main>
   );

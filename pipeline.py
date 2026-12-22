@@ -21,7 +21,7 @@ import policy
 from audit import log_audit
 from auth import User
 from cache import cache_key, get_cached_response, store_cached_response
-from config import GatewayConfig, load_config
+from config import GatewayConfig, load_config, settings
 from cost import compute_cost, count_tokens
 from database import Prompt, get_session
 from guardrails import has_rules, run_guardrails
@@ -41,10 +41,11 @@ class Caller:
     user: User
     api_key_id: Optional[int] = None
     allowed_models: Optional[list[str]] = None
-    visitor_id: Optional[str] = None  # demo-mode session, for per-visitor limits
 
     @property
     def scope(self) -> str:
+        if self.user.visitor_id:
+            return f"visitor:{self.user.visitor_id}"
         return f"key:{self.api_key_id}" if self.api_key_id else f"user:{self.user.id}"
 
 
@@ -150,6 +151,9 @@ class Context:
               fallback_from: Optional[str] = None, input_tokens: Optional[int] = None,
               output_tokens: Optional[int] = None, cost: Optional[float] = None,
               cache_hit: bool = False, prompt_text: Optional[str] = None):
+        if settings.demo_mode:
+            # All accounts (even admins) are shared. Only fixtures belong in history/audit.
+            return
         masked_msgs = [{"role": m.role, "content": m.content} for m in self.masked_messages]
         tokens = None if input_tokens is None and output_tokens is None else (input_tokens or 0) + (output_tokens or 0)
         row = Prompt(
@@ -220,9 +224,16 @@ async def _mask_for_storage(ctx: Context, messages: list[LLMMessage]) -> None:
 
 async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConfig] = None) -> Context:
     """Run every stage before the provider call. Raises GatewayError when a stage stops the request."""
-    ctx = Context(caller, req, config or load_config())
+    ctx = Context(caller, req, load_config() if settings.demo_mode else config or load_config())
     user = caller.user
     department = user.department
+    if settings.demo_mode:
+        if not user.visitor_id:
+            raise GatewayError(401, "invalid_session", "A demo session is required")
+        if len(req.messages) > 32 or sum(len(m.content) for m in req.messages) > 4000:
+            raise GatewayError(413, "input_too_large", "Demo maximum: 32 messages and 4000 characters")
+        if count_tokens("\n".join(m.content for m in req.messages), "demo/echo") > 500:
+            raise GatewayError(413, "input_too_large", "Demo maximum: 500 input tokens")
 
     # 1. Auth / policy
     t = time.perf_counter()
@@ -242,7 +253,7 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
     # 2. Budget
     t = time.perf_counter()
     try:
-        ctx.usage_ids = reserve(user.username, department, caller.api_key_id)
+        ctx.usage_ids = reserve(user.visitor_id or user.username, department, caller.api_key_id)
     except RateLimitExceeded as e:
         ctx.step("budget", "blocked", t, reason=str(e))
         raise ctx.fail(429, "rate_limited", str(e), status="rate_limited", prompt_text="",
@@ -267,7 +278,8 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
             checked_messages.append(m)
     if blocked:
         ctx.step("guardrails", "blocked", t, blocked=blocked, warned=warned)
-        await _mask_for_storage(ctx, req.messages)
+        if not settings.demo_mode:
+            await _mask_for_storage(ctx, req.messages)
         raise ctx.fail(422, "guardrail_blocked", "Blocked by guardrail: " + "; ".join(blocked),
                        status="blocked", extra={"guardrail_violations": blocked})
     ctx.warnings += warned

@@ -2,7 +2,7 @@
 
 import { FlaskConical, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { FormEvent, useState } from "react";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { ConfirmDialog, Dialog, EmptyState, ErrorState, Field, Switch, TableSkeleton, useToast } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
@@ -204,6 +204,7 @@ function GuardrailDialog({ initial, onClose, onSaved }: { initial: Draft; onClos
 
 export default function GuardrailsPage() {
   const { isAdmin } = useSession();
+  const { demoMode } = useHealth();
   const toast = useToast();
   const { data, error, reload } = useApi<GuardrailRow[]>(isAdmin ? "/admin/guardrails" : null);
   const [editing, setEditing] = useState<Draft | null>(null);
@@ -235,13 +236,13 @@ export default function GuardrailsPage() {
   return (
     <div className="page">
       <PageHead title="Guardrails" sub="Rules that check prompts before they reach a model, and replies before they reach your users."
-        actions={<button type="button" className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> New rule</button>} />
+        actions={<button type="button" disabled={demoMode} className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> New rule</button>} />
 
       <section className="panel panel-pad stack" aria-labelledby="presets-title">
         <h2 className="panel-title" id="presets-title">Start from a preset</h2>
         <div className="presets">
           {PRESETS.map((p) => (
-            <button key={p.title} type="button" className="preset" onClick={() => setEditing({ ...BLANK, ...p.draft })}>
+            <button key={p.title} type="button" disabled={demoMode} className="preset" onClick={() => setEditing({ ...BLANK, ...p.draft })}>
               <strong>{p.title}</strong>
               <span>{p.desc}</span>
             </button>
@@ -283,11 +284,11 @@ export default function GuardrailsPage() {
                     <td data-label="Check">{CHECKS[g.check_type as Check]?.label ?? g.check_type}</td>
                     <td data-label="Action"><span className={`badge ${g.action === "block" ? "bad" : g.action === "redact" ? "accent" : ""}`}>{g.action}</span></td>
                     <td data-label="Scope" className="mono" style={{ fontSize: 12.5 }}>{[g.target_model, g.target_department].filter(Boolean).join(" · ") || <span className="muted">everyone</span>}</td>
-                    <td data-label="Active"><Switch checked={g.is_active !== false} onChange={(v) => toggle(g, v)} label={`${g.name} active`} /></td>
+                    <td data-label="Active"><Switch disabled={demoMode} checked={g.is_active !== false} onChange={(v) => toggle(g, v)} label={`${g.name} active`} /></td>
                     <td data-label="" className="num">
                       <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit ${g.name}`} onClick={() => setEditing(fromRow(g))}><Pencil aria-hidden /></button>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete ${g.name}`} onClick={() => setDeleting(g)}><Trash2 aria-hidden /></button>
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit ${g.name}`} onClick={() => setEditing(fromRow(g))}><Pencil aria-hidden /></button>
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete ${g.name}`} onClick={() => setDeleting(g)}><Trash2 aria-hidden /></button>
                       </span>
                     </td>
                   </tr>

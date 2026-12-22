@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-22 — V2 M4: echo-only demo preparation
+
+- Added one-click demo roles, a guided Playground, cold-start retry and 500 fictional requests.
+- Isolated demo storage and quotas from the normal gateway. Demo requests use
+  local echo only; visitors cannot edit shared configuration or issue keys.
+- Added a Docker Space template and Vercel instructions. Built the allowlisted
+  Linux/amd64 image and verified readiness, both roles, echo-only model listing,
+  streaming and masking in the container. Public hosting is pending.
+- Added a free Render Blueprint and tested both roles at 512 MiB and 0.1 CPU
+  locally. This is a smoke test, not a concurrency benchmark.
+
 ## 2026-12-12 — V2 M3: dashboard rebuild
 
 ### Added

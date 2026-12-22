@@ -2,7 +2,7 @@
 
 import { Gauge, Pencil, Plus, Trash2 } from "lucide-react";
 import { FormEvent, useState } from "react";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { ConfirmDialog, Dialog, EmptyState, ErrorState, Field, Switch, TableSkeleton, useToast } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
@@ -109,6 +109,7 @@ function LimitDialog({ draft, onClose, onSaved }: { draft: Draft | null; onClose
 
 export default function LimitsPage() {
   const { isAdmin } = useSession();
+  const { demoMode } = useHealth();
   const toast = useToast();
   const { data, error, reload } = useApi<LimitRow[]>(isAdmin ? "/admin/rate-limits" : null);
   const { data: overview } = useApi<Overview>("/analytics/overview?range=30d");
@@ -148,7 +149,7 @@ export default function LimitsPage() {
   return (
     <div className="page">
       <PageHead title="Budgets and limits" sub="Cap requests and tokens per user, department, key or for everyone."
-        actions={<button type="button" className="btn btn-primary" onClick={() => setEditing({ ...EMPTY })}><Plus aria-hidden /> New limit</button>} />
+        actions={<button type="button" disabled={demoMode} className="btn btn-primary" onClick={() => setEditing({ ...EMPTY })}><Plus aria-hidden /> New limit</button>} />
 
       <section className="panel panel-pad" aria-labelledby="budget-title">
         <div className="row" style={{ alignItems: "flex-start" }}>
@@ -181,7 +182,7 @@ export default function LimitsPage() {
           <TableSkeleton rows={4} cols={6} />
         ) : data.length === 0 ? (
           <EmptyState icon={<Gauge aria-hidden />} title="No limits yet"
-            action={<button type="button" className="btn btn-primary" onClick={() => setEditing({ ...EMPTY })}><Plus aria-hidden /> Add a limit</button>}>
+            action={!demoMode && <button type="button" className="btn btn-primary" onClick={() => setEditing({ ...EMPTY })}><Plus aria-hidden /> Add a limit</button>}>
             Without limits, anyone with access can spend as much as the providers allow. Start with a per-user hourly cap.
           </EmptyState>
         ) : (
@@ -207,14 +208,14 @@ export default function LimitsPage() {
                     <td data-label="Window" className="mono">per {l.window}</td>
                     <td data-label="Max requests" className="num mono">{l.max_requests ? num(l.max_requests) : "—"}</td>
                     <td data-label="Max tokens" className="num mono">{l.max_tokens ? num(l.max_tokens) : "—"}</td>
-                    <td data-label="Active"><Switch checked={l.is_active} onChange={(v) => toggle(l, v)} label={`Limit ${l.id} active`} /></td>
+                    <td data-label="Active"><Switch disabled={demoMode} checked={l.is_active} onChange={(v) => toggle(l, v)} label={`Limit ${l.id} active`} /></td>
                     <td data-label="" className="num">
                       <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit limit ${l.id}`}
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit limit ${l.id}`}
                           onClick={() => setEditing({ ...l, target: l.target ?? "", max_requests: l.max_requests ? String(l.max_requests) : "", max_tokens: l.max_tokens ? String(l.max_tokens) : "" })}>
                           <Pencil aria-hidden />
                         </button>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete limit ${l.id}`} onClick={() => setDeleting(l)}>
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Delete limit ${l.id}`} onClick={() => setDeleting(l)}>
                           <Trash2 aria-hidden />
                         </button>
                       </span>

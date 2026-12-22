@@ -2,11 +2,12 @@
 
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useState } from "react";
-import { BrandMark } from "@/components/session";
+import { BrandMark, useHealth } from "@/components/session";
 import { Field } from "@/components/ui";
 import { api, ApiError, createFirstAdmin } from "@/lib/api";
 
 export default function SetupPage() {
+  const { demoMode } = useHealth();
   const router = useRouter();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
@@ -15,10 +16,16 @@ export default function SetupPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (demoMode) {
+      router.replace("/login");
+      return;
+    }
     api<{ needs_setup: boolean }>("/setup/status", { auth: false })
       .then((s) => !s.needs_setup && router.replace("/login"))
       .catch(() => {});
-  }, [router]);
+  }, [router, demoMode]);
+
+  if (demoMode) return null;
 
   const tooShort = password.length > 0 && password.length < 8;
   const mismatch = confirm.length > 0 && confirm !== password;

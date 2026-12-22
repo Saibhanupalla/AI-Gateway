@@ -2,7 +2,7 @@
 
 import { KeyRound, Plus, TriangleAlert } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { CodeBlock, ConfirmDialog, CopyButton, Dialog, EmptyState, ErrorState, Field, Segmented, TableSkeleton, useToast } from "@/components/ui";
 import { api, apiBase, ApiError } from "@/lib/api";
@@ -150,6 +150,7 @@ print(client.chat.completions.create(
 
 export default function KeysPage() {
   const { isAdmin, bumpUsage } = useSession();
+  const { demoMode } = useHealth();
   const toast = useToast();
   const [scope, setScope] = useState<"mine" | "all">("mine");
   const { data, error, reload } = useApi<ApiKeyRow[]>(`/keys${scope === "all" ? "?all=true" : ""}`);
@@ -181,7 +182,7 @@ export default function KeysPage() {
         sub="Give each app its own key: scope it to models, cap it, and revoke it without touching the others."
         actions={<>
           {isAdmin && <Segmented label="Show keys" value={scope} onChange={setScope} options={[{ value: "mine", label: "Mine" }, { value: "all", label: "Everyone's" }]} />}
-          <button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus aria-hidden /> New key</button>
+          <button type="button" disabled={demoMode} className="btn btn-primary" onClick={() => setCreating(true)}><Plus aria-hidden /> New key</button>
         </>}
       />
       <section className="panel" aria-label="Keys">
@@ -191,7 +192,7 @@ export default function KeysPage() {
           <TableSkeleton rows={4} cols={6} />
         ) : data.length === 0 ? (
           <EmptyState icon={<KeyRound aria-hidden />} title="No API keys yet"
-            action={<button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus aria-hidden /> Create your first key</button>}>
+            action={!demoMode && <button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus aria-hidden /> Create your first key</button>}>
             Keys let your apps call the gateway with any OpenAI SDK. Each key gets its own usage, limits and audit trail.
           </EmptyState>
         ) : (
@@ -231,7 +232,7 @@ export default function KeysPage() {
                     </td>
                     <td data-label="" className="num">
                       {k.status !== "revoked" && (
-                        <button type="button" className="btn btn-sm btn-danger" onClick={() => setRevoking(k)} aria-label={`Revoke key ${k.name}`}>Revoke</button>
+                        <button type="button" disabled={demoMode} className="btn btn-sm btn-danger" onClick={() => setRevoking(k)} aria-label={`Revoke key ${k.name}`}>Revoke</button>
                       )}
                     </td>
                   </tr>

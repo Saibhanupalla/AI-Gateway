@@ -7,13 +7,12 @@ Two sources:
 """
 import os
 import secrets
+import tempfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import yaml
 from dotenv import load_dotenv
-
-load_dotenv()
 
 CONFIG_PATH = os.getenv("GATEWAY_CONFIG_PATH", "gateway_config.yaml")
 
@@ -38,15 +37,13 @@ class Settings:
 
 def _load_settings() -> Settings:
     demo_mode = _env_bool("DEMO_MODE")
-    secret = os.getenv("JWT_SECRET_KEY", "").strip()
+    secret = secrets.token_urlsafe(48) if demo_mode else os.getenv("JWT_SECRET_KEY", "").strip()
     if not secret:
-        if not demo_mode:
-            raise RuntimeError(
-                "JWT_SECRET_KEY is not set. Generate one with\n"
-                "    python -c \"import secrets; print(secrets.token_urlsafe(48))\"\n"
-                "and put it in .env (or set DEMO_MODE=true for a throwaway demo)."
-            )
-        secret = secrets.token_urlsafe(48)
+        raise RuntimeError(
+            "JWT_SECRET_KEY is not set. Generate one with\n"
+            "    python -c \"import secrets; print(secrets.token_urlsafe(48))\"\n"
+            "and put it in .env (or set DEMO_MODE=true for a throwaway demo)."
+        )
     origins = [
         o.strip().rstrip("/")
         for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -57,10 +54,15 @@ def _load_settings() -> Settings:
         jwt_secret_key=secret,
         access_token_expire_minutes=int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480")),
         cors_origins=origins,
-        database_url=os.getenv("DATABASE_URL", "sqlite:///ai_gateway.db"),
+        database_url=(f"sqlite:///{_demo_dir.name}/demo.db" if demo_mode
+                      else os.getenv("DATABASE_URL", "sqlite:///ai_gateway.db")),
     )
 
 
+if not _env_bool("DEMO_MODE"):
+    load_dotenv()
+# Keep the private directory alive for this process, including SQLite's connection pool.
+_demo_dir = tempfile.TemporaryDirectory(prefix="gateway-demo-") if _env_bool("DEMO_MODE") else None
 settings = _load_settings()
 
 
@@ -159,6 +161,12 @@ class GatewayConfig:
 
 def load_config(path: Optional[str] = None) -> GatewayConfig:
     """Load gateway configuration from YAML. Falls back to defaults if the file is missing."""
+    if settings.demo_mode:
+        return GatewayConfig(
+            providers={"demo": ProviderConfig("demo", requires_key=False, models=["demo/echo"])},
+            routing=RoutingConfig(default_model="demo/echo"),
+            pricing={"demo/echo": Price(0, 0)},
+        )
     path = path or os.getenv("GATEWAY_CONFIG_PATH", CONFIG_PATH)
     if not os.path.exists(path):
         return GatewayConfig()

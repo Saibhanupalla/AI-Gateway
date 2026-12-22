@@ -7,7 +7,7 @@ tokens). A model without a price gets cost = None rather than a guess.
 """
 from typing import Dict, Optional
 
-from config import Price
+from config import Price, settings
 
 
 def count_tokens(text: str, model: str = "gpt-4o-mini") -> int:
@@ -20,8 +20,11 @@ def count_tokens(text: str, model: str = "gpt-4o-mini") -> int:
             encoding = tiktoken.encoding_for_model(model)
         except KeyError:
             encoding = tiktoken.get_encoding("cl100k_base")
-        return len(encoding.encode(text))
+        return len(encoding.encode_ordinary(text))
     except Exception:
+        if settings.demo_mode:
+            # Conservative upper bound if tokenizer data is unavailable.
+            return len(text.encode("utf-8"))
         return max(1, len(text) // 4)
 
 

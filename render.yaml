@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: saibhanu-ai-gateway
+    runtime: docker
+    plan: free
+    branch: v2
+    autoDeployTrigger: "off"
+    dockerfilePath: ./deploy/space/Dockerfile
+    dockerContext: .
+    healthCheckPath: /ready
+    envVars:
+      - key: PORT
+        value: "7860"
+      - key: DEMO_MODE
+        value: "true"
+      - key: CORS_ORIGINS
+        value: https://saibhanu-ai-gateway.vercel.app

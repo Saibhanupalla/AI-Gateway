@@ -3,7 +3,7 @@
 import { Pencil, Plus, Users } from "lucide-react";
 import Link from "next/link";
 import { FormEvent, useState } from "react";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { ConfirmDialog, Dialog, EmptyState, ErrorState, Field, TableSkeleton, useToast } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
@@ -79,6 +79,7 @@ function UserDialog({ initial, onClose, onSaved }: { initial: Draft; onClose: ()
 
 export default function UsersPage() {
   const { isAdmin, me } = useSession();
+  const { demoMode } = useHealth();
   const toast = useToast();
   const { data, error, reload } = useApi<UserRow[]>(isAdmin ? "/analytics/users" : null);
   const [editing, setEditing] = useState<Draft | null>(null);
@@ -100,7 +101,7 @@ export default function UsersPage() {
   return (
     <div className="page">
       <PageHead title="Users" sub="Who can sign in, what they can manage, and what they've spent."
-        actions={<button type="button" className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> Add user</button>} />
+        actions={<button type="button" disabled={demoMode} className="btn btn-primary" onClick={() => setEditing({ ...BLANK })}><Plus aria-hidden /> Add user</button>} />
       <section className="panel" aria-label="Users">
         {error && !data ? (
           <ErrorState error={error} onRetry={reload} />
@@ -138,13 +139,13 @@ export default function UsersPage() {
                     <td data-label="Status"><span className="status"><span className={`dot ${u.disabled ? "idle" : ""}`} aria-hidden />{u.disabled ? "disabled" : "active"}</span></td>
                     <td data-label="" className="num">
                       <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-                        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit ${u.username}`}
+                        <button type="button" disabled={demoMode} className="btn btn-ghost btn-sm btn-icon" aria-label={`Edit ${u.username}`}
                           onClick={() => setEditing({ id: u.id, username: u.username, password: "", full_name: u.full_name ?? "", email: u.email ?? "", role: u.role, department: u.department ?? "" })}>
                           <Pencil aria-hidden />
                         </button>
                         {u.id !== me.id && (u.disabled
-                          ? <button type="button" className="btn btn-sm" onClick={() => setDisabled(u, false)}>Enable</button>
-                          : <button type="button" className="btn btn-sm btn-danger" onClick={() => setDisabling(u)}>Disable</button>)}
+                          ? <button type="button" disabled={demoMode} className="btn btn-sm" onClick={() => setDisabled(u, false)}>Enable</button>
+                          : <button type="button" disabled={demoMode} className="btn btn-sm btn-danger" onClick={() => setDisabling(u)}>Disable</button>)}
                       </span>
                     </td>
                   </tr>

@@ -8,7 +8,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from config import settings
@@ -30,6 +30,7 @@ class User(BaseModel):
     disabled: Optional[bool] = None
     role: str
     department: Optional[str] = None
+    visitor_id: Optional[str] = Field(default=None, exclude=True)
 
 
 class UserInDB(User):
@@ -199,7 +200,10 @@ def user_from_jwt(token: str) -> User:
         raise _credentials_exception()
     if user.disabled:
         raise _credentials_exception("This account is disabled")
-    return User(**user.model_dump(exclude={"hashed_password"}))
+    visitor = payload.get("jti") if settings.demo_mode else None
+    if settings.demo_mode and not visitor:
+        raise _credentials_exception()
+    return User(**user.model_dump(exclude={"hashed_password"}), visitor_id=visitor)
 
 
 async def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> User:

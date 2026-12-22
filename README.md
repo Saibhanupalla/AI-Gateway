@@ -4,6 +4,58 @@ A self-hostable LLM gateway: one OpenAI-compatible endpoint in front of OpenAI, 
 local models that masks personal data before it leaves, enforces budgets, rate limits and guardrails,
 caches, falls back between providers, and shows where every token and dollar went.
 
+## Recruiter demo (no provider keys)
+
+Run the API with `DEMO_MODE=true PII_SPACY_MODEL=en_core_web_sm` after installing
+the small spaCy model. Use one worker. The dashboard detects demo mode from
+`/health`. Only `demo/echo` runs: it demonstrates masking and streaming, not AI
+inference. Use fictional inputs. The 500 historical requests are simulated.
+Configuration and keys are read-only. Restarting resets the demo database,
+sessions and quotas (20 prompts/session, 300 total per UTC day, 500 input tokens).
+
+### Render backend + Vercel dashboard
+
+[Deploy the demo API to Render](https://render.com/deploy?repo=https://github.com/Saibhanupalla/AI-Gateway/tree/v2)
+using the Free plan. The Blueprint builds the demo Dockerfile from `v2` and
+checks `/ready`. Do not add provider keys. The free service can sleep when idle.
+Verify `/health` returns `demo_mode: true`, then set `API_URL` on the Vercel
+Next.js project (`dashboard/`) to the actual `https://…onrender.com` origin.
+Set `CORS_ORIGINS` on Render to the exact dashboard production origin if it
+differs from the Blueprint default. Redeploy the dashboard after changing its URL.
+
+### Alternative: Hugging Face Docker Space (may require PRO)
+
+1. Create a Hugging Face Docker Space on CPU Basic. From this repository root,
+   prepare a clean upload directory with only the demo files:
+
+   ```sh
+   python3 - <<'PY'
+   from pathlib import Path
+   import shutil, tempfile
+   target = Path(tempfile.mkdtemp(prefix="gateway-space-"))
+   template = Path("deploy/space")
+   for name in ("README.md", "Dockerfile", ".dockerignore"):
+       shutil.copyfile(template / name, target / name)
+   for line in (template / ".dockerignore").read_text().splitlines():
+       if line.startswith("!"):
+           path = Path(line[1:])
+           (target / path).parent.mkdir(exist_ok=True)
+           shutil.copyfile(path, target / path)
+   print(target)
+   PY
+   ```
+
+2. Build and test that directory locally with Docker before publishing. Upload
+   its contents (including `.dockerignore`) at the Space root, **not** the full
+   checkout. Do not add keys. Check `/health` reports `demo_mode: true` and
+   `/ready` returns 200 on the direct `https://…hf.space` URL.
+3. Deploy `dashboard/` as a Next.js project on Vercel with `API_URL` set to
+   that direct HTTPS origin (no trailing slash). Set the Space variable
+   `CORS_ORIGINS` to the exact Vercel production origin, without a trailing slash.
+4. From a private browser window try both roles, send the masking sample in
+   Playground, and confirm only `demo/echo` is available. Never point a public
+   demo at a personal gateway. A sleeping Space may take time to wake up.
+
 ## Features
 - **OpenAI-compatible API** (`/v1/chat/completions`, `/v1/models`) with streaming. Existing code
   works by changing `base_url`.

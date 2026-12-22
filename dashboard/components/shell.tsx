@@ -140,7 +140,31 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
+function DemoGuide({ expanded }: { expanded: boolean }) {
+  const { isAdmin } = useSession();
+  return (
+    <aside className="notice accent demo-guide" aria-label="Live demo">
+      <FlaskConical aria-hidden />
+      <div>
+        <strong>Shared demo · fictional data</strong> — Local echo only, no external AI. Never enter sensitive information.
+        <br />Configuration, users and keys are read-only.
+        <details open={expanded}>
+          <summary>What to try</summary>
+          <ol>
+            <li>Open the <Link href="/playground">Playground</Link>, choose “Mask personal data” and send the sample.</li>
+            <li>Compare the echo with the masked prompt in Inspector, then open Full trace to see each check.</li>
+            <li>{isAdmin
+              ? <>Compare team <Link href="/requests">requests</Link> and inspect the <Link href="/guardrails">guardrails</Link>.</>
+              : <>Review your <Link href="/requests">requests</Link>, then sign out and try the admin view.</>}</li>
+          </ol>
+        </details>
+      </div>
+    </aside>
+  );
+}
+
 export function AppShell({ children }: { children: ReactNode }) {
+  const { demoMode } = useHealth();
   const [drawer, setDrawer] = useState(false);
   const ref = useRef<HTMLDialogElement>(null);
   const pathname = usePathname();
@@ -170,6 +194,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
           </header>
           <main id="main" className="main" tabIndex={-1} key={pathname}>
+            {demoMode && <DemoGuide expanded={pathname === "/overview"} />}
             {children}
           </main>
         </div>

@@ -82,6 +82,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+if settings.demo_mode:
+    from demo import DemoGate, login
+    app.add_middleware(DemoGate)
+    app.post("/demo/login")(login)
+
 # Bearer tokens only (no cookies), so credentials are never needed cross-origin.
 app.add_middleware(
     CORSMiddleware,
@@ -365,7 +370,7 @@ def read_my_usage(current_user: User = Depends(get_current_user)):
     `percent` is the fullest limit that applies, measured the same way the
     rate limiter enforces it; it is null when no limit applies.
     """
-    limits = get_limit_status(current_user.username, current_user.department)
+    limits = get_limit_status(current_user.visitor_id or current_user.username, current_user.department)
     for lim in limits:
         shares = []
         if lim["max_tokens"]:
@@ -677,16 +682,25 @@ def list_guardrails(current_user: User = Depends(check_admin_role)):
 
 @app.get("/admin/guardrails/check-types")
 def guardrail_check_types(current_user: User = Depends(check_admin_role)):
-    return sorted(BUILTIN_CHECKS)
+    return sorted(name for name in BUILTIN_CHECKS if not settings.demo_mode or name != "regex_filter")
 
 
 @app.post("/admin/guardrails/test")
 def test_guardrail(req: GuardrailTestRequest, current_user: User = Depends(check_admin_role)):
+    if settings.demo_mode:
+        if req.check_type == "regex_filter":
+            raise HTTPException(403, "Custom regular expressions are disabled in the live demo")
+        if len(req.text) > 4000 or len(req.config_json or "") > 1024:
+            raise HTTPException(413, "Demo rule tests allow 4000 text and 1024 configuration characters")
     try:
         config = validate_rule(req.check_type, req.config_json, req.action, req.stage)
-    except ValueError as e:
+        if settings.demo_mode and req.check_type == "prohibited_topics":
+            topics = config.get("topics", [])
+            if not isinstance(topics, list) or not all(isinstance(t, str) for t in topics):
+                raise ValueError("topics must be a list of strings")
+        return test_rule(req.check_type, config, req.action, req.text)
+    except (TypeError, ValueError, OverflowError, RecursionError) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return test_rule(req.check_type, config, req.action, req.text)
 
 
 @app.post("/admin/guardrails")

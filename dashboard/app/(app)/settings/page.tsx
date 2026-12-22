@@ -158,7 +158,7 @@ function AdminSettings() {
                     <td data-label="Name">{k.key_name}</td>
                     <td data-label="Key" className="mono">{k.key_preview}</td>
                     <td data-label="Added">{dateTime(k.created_at)} · {k.created_by}</td>
-                    <td data-label="" className="num"><button type="button" className="btn btn-sm btn-danger" onClick={() => setRevoking(k)}>Revoke</button></td>
+                    <td data-label="" className="num"><button type="button" disabled={demoMode} className="btn btn-sm btn-danger" onClick={() => setRevoking(k)}>Revoke</button></td>
                   </tr>
                 ))}
               </tbody>

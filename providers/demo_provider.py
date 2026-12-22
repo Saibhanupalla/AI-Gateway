@@ -41,7 +41,7 @@ class DemoProvider(LLMProvider):
         text = _reply(messages, opts.max_tokens)
         prompt = "\n".join(m.content for m in messages)
         return LLMResponse(content=text, model=model, provider=self.type,
-                           input_tokens=count_tokens(prompt), output_tokens=count_tokens(text))
+                           input_tokens=count_tokens(prompt, model), output_tokens=count_tokens(text, model))
 
     async def stream(self, model: str, messages: List[LLMMessage], opts: CallOptions) -> AsyncIterator[StreamChunk]:
         text = _reply(messages, opts.max_tokens)
@@ -50,7 +50,7 @@ class DemoProvider(LLMProvider):
             yield StreamChunk(delta=word if i == 0 else " " + word)
             await asyncio.sleep(0.015)
         prompt = "\n".join(m.content for m in messages)
-        yield StreamChunk(input_tokens=count_tokens(prompt), output_tokens=count_tokens(text))
+        yield StreamChunk(input_tokens=count_tokens(prompt, model), output_tokens=count_tokens(text, model))
 
 
 register_provider(DemoProvider())

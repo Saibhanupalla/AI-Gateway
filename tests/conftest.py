@@ -11,6 +11,7 @@ from typing import AsyncIterator, List, Optional
 
 _TMP = tempfile.mkdtemp(prefix="ai-gateway-tests-")
 os.environ.update({
+    "PYTHON_DOTENV_DISABLED": "1",
     "DATABASE_URL": f"sqlite:///{_TMP}/test.db",
     "JWT_SECRET_KEY": "test-secret-not-used-anywhere-else",
     "GATEWAY_CONFIG_PATH": str(Path(__file__).parent / "gateway_test.yaml"),
