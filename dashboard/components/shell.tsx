@@ -141,19 +141,6 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
-function DemoGuide() {
-  return (
-    <aside className="notice accent demo-guide" aria-label="Live demo">
-      <FlaskConical aria-hidden />
-      <div>
-        <strong>Shared demo · sample traffic is fictional.</strong> Use fictional data only. Choose local echo to keep prompts off Google’s servers.
-        <br />Configuration, users and keys are read-only.
-      </div>
-      <LiveTour />
-    </aside>
-  );
-}
-
 export function AppShell({ children }: { children: ReactNode }) {
   const { demoMode } = useHealth();
   const [drawer, setDrawer] = useState(false);
@@ -168,7 +155,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [drawer]);
 
   return (
-    <>
+    <LiveTour enabled={demoMode}>
       <a href="#main" className="skip-link">Skip to content</a>
       <div className="shell">
         <aside className="desktop-sidebar" aria-label="Sidebar">
@@ -185,7 +172,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
           </header>
           <main id="main" className="main" tabIndex={-1} key={pathname}>
-            {demoMode && <DemoGuide />}
             {children}
           </main>
         </div>
@@ -206,7 +192,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </>
         )}
       </dialog>
-    </>
+    </LiveTour>
   );
 }
 

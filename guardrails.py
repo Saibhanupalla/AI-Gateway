@@ -161,10 +161,10 @@ def _matching_rules(stage: str, model: Optional[str], department: Optional[str])
 
 
 def run_guardrails(text: str, stage: str, model: Optional[str] = None,
-                   department: Optional[str] = None) -> GuardrailOutcome:
+                   department: Optional[str] = None, extra_rules=()) -> GuardrailOutcome:
     """Run every matching active rule for `stage`. Stops at the first blocking violation."""
     outcome = GuardrailOutcome(text=text)
-    for rule in _matching_rules(stage, model, department):
+    for rule in (*_matching_rules(stage, model, department), *extra_rules):
         try:
             config = json.loads(rule.config_json) if rule.config_json else {}
         except json.JSONDecodeError:

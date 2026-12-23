@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { PipelineStrip, SpendChart } from "@/components/charts";
 import { RequestsTable } from "@/components/requests-table";
-import { useSession } from "@/components/session";
+import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { EmptyState, ErrorState, Segmented, Skeleton, TableSkeleton } from "@/components/ui";
 import { money, ms, num } from "@/lib/format";
@@ -26,6 +26,7 @@ function HeroNumber({ value }: { value: number }) {
 }
 
 export default function OverviewPage() {
+  const { demoMode } = useHealth();
   const { isAdmin, me } = useSession();
   const [range, setRange] = useState<Range>("30d");
   const { data, error, loading, reload } = useApi<Overview>(`/analytics/overview?range=${range}`);
@@ -42,7 +43,7 @@ export default function OverviewPage() {
         actions={
           <>
             <Link href="/playground" className="btn"><FlaskConical aria-hidden /> Playground</Link>
-            <Link href="/keys" className="btn btn-primary"><KeyRound aria-hidden /> New API key</Link>
+            <Link href="/keys" className="btn btn-primary"><KeyRound aria-hidden /> {demoMode ? "Keys" : "New API key"}</Link>
           </>
         }
       />
@@ -52,7 +53,7 @@ export default function OverviewPage() {
       ) : (
         <>
           <section className="panel grid-hero" aria-label="Spend">
-            <div className="hero">
+            <div className="hero" data-tour-target>
               {month ? (
                 <>
                   <HeroNumber value={month.spent_usd} />

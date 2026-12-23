@@ -4,6 +4,8 @@ import { Code2, Eraser, Send, Square } from "lucide-react";
 import Link from "next/link";
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Masked } from "@/components/masked";
+import { useTour } from "@/components/tour-context";
+import { TourChat } from "./tour";
 import { useHealth, useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { Timeline } from "@/components/trace";
@@ -75,6 +77,7 @@ function explain(err: ApiError): string {
 }
 
 export default function PlaygroundPage() {
+  const { step } = useTour();
   const { bumpUsage } = useSession();
   const { demoMode } = useHealth();
   const { data: models, error, reload, loading } = useApi<{ data: Model[] }>("/v1/models");
@@ -152,6 +155,13 @@ export default function PlaygroundPage() {
   const meta = lastAssistant?.meta;
   const result = replyInfo(lastAssistant?.model ?? chosen, meta, lastAssistant?.streamedModel);
   const ents = Object.entries(meta?.pii_entities ?? {});
+
+  if (demoMode && (step === "send" || step === "block" || step === "cache")) {
+    return <div className="page">
+      <PageHead title="Playground" sub="Local echo stays on the gateway." />
+      <TourChat key={step} step={step} />
+    </div>;
+  }
 
   return (
     <div className="page">

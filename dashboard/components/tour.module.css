@@ -1,0 +1,51 @@
+.card, .setup {
+  display: grid;
+  gap: 14px;
+  padding: clamp(16px, 3vw, 28px);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.setup { max-width: 620px; justify-items: start; }
+.member, .label, .actions { display: flex; align-items: center; gap: 8px; }
+.member { width: 100%; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.member code { margin-left: auto; font-size: 12px; color: var(--muted); }
+.label { justify-content: space-between; color: var(--accent-ink); font: 600 11px var(--font-mono); text-transform: uppercase; letter-spacing: .1em; }
+.actions { flex-wrap: wrap; gap: 5px; }
+.setup .actions button { min-width: 70px; font: 600 17px var(--font-mono); }
+.card {
+  position: fixed;
+  z-index: 202;
+  right: 12px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  width: min(386px, 100vw - 24px);
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 18px;
+  box-shadow: 0 16px 60px #0003, 0 2px 8px #0001;
+}
+.card h2, .setup h2 { font-size: 21px; line-height: 1.2; letter-spacing: -.035em; }
+.card p, .setup p { font-size: 14px; color: var(--ink-2); line-height: 1.5; }
+.scene p { margin-top: 6px; }
+.small { padding: 7px; width: fit-content; }
+.welcome { top: 50%; left: 50%; bottom: auto; transform: translate(-50%, -50%); width: min(450px, 100vw - 28px); padding: 26px; gap: 20px; }
+.welcome h2 { font-size: 28px; }
+.track { height: 4px; background: var(--line); border-radius: 10px; overflow: hidden; }
+.track i { display: block; background: var(--accent); height: 100%; }
+.veil, .ring { position: fixed; z-index: 201; }
+.veil { inset: 0; background: #10101870; backdrop-filter: blur(4px); }
+.ring { pointer-events: none; border-radius: 11px; outline: 2px solid var(--accent); box-shadow: 0 0 0 6px #ff5b1f26, 0 0 0 200vmax #10101838; }
+.ring[data-low=true] + .card { top: 12px; bottom: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .member { animation: enter .32s backwards; }
+  .scene, .ring, :global(body):has(.card) :global(#main) { animation: enter .25s ease-out; }
+  .track i { transition: width .3s; }
+}
+@keyframes enter { from { opacity: 0; translate: 0 6px; } }
+@media (max-width: 600px) {
+  .card:not(.welcome) { padding: 12px; gap: 8px; }
+  .card p { font-size: 13px; }
+  .card h2 { font-size: 18px; }
+  .actions { gap: 3px; }
+  .actions button { padding-inline: 8px; }
+}

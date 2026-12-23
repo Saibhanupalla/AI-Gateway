@@ -151,9 +151,6 @@ class Context:
               fallback_from: Optional[str] = None, input_tokens: Optional[int] = None,
               output_tokens: Optional[int] = None, cost: Optional[float] = None,
               cache_hit: bool = False, prompt_text: Optional[str] = None):
-        if settings.demo_mode:
-            # All accounts (even admins) are shared. Only fixtures belong in history/audit.
-            return
         masked_msgs = [{"role": m.role, "content": m.content} for m in self.masked_messages]
         tokens = None if input_tokens is None and output_tokens is None else (input_tokens or 0) + (output_tokens or 0)
         row = Prompt(
@@ -183,10 +180,19 @@ class Context:
         )
         session = get_session()
         try:
+            if settings.demo_mode:
+                from sqlalchemy import delete
+                row.demo_session = self.caller.user.visitor_id
             session.add(row)
+            if settings.demo_mode:
+                session.flush()
+                # Bound even repeated 429s, which do not consume reservations.
+                session.execute(delete(Prompt).where(Prompt.id <= row.id - 1000))
             session.commit()
         finally:
             session.close()
+        if settings.demo_mode:
+            return
         log_audit(
             action="create_prompt" if status == "ok" else f"prompt_{status}",
             username=self.caller.user.username,
@@ -227,7 +233,10 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
     ctx = Context(caller, req, load_config() if settings.demo_mode else config or load_config())
     user = caller.user
     department = user.department
+    session_limit, extra_rules = None, ()
     if settings.demo_mode:
+        from demo import session_rules
+        session_limit, extra_rules = session_rules(user)
         if not user.visitor_id:
             raise GatewayError(401, "invalid_session", "A demo session is required")
         req.max_tokens = min(req.max_tokens or 512, 512)
@@ -254,7 +263,8 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
     # 2. Budget
     t = time.perf_counter()
     try:
-        ctx.usage_ids = reserve(user.visitor_id or user.username, department, caller.api_key_id)
+        ctx.usage_ids = reserve(user.quota_id or user.visitor_id or user.username, department, caller.api_key_id,
+                                demo_session=user.visitor_id, session_limit=session_limit)
     except RateLimitExceeded as e:
         ctx.step("budget", "blocked", t, reason=str(e))
         raise ctx.fail(429, "rate_limited", str(e), status="rate_limited", prompt_text="",
@@ -267,7 +277,7 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
     blocked, redacted, warned, checked = [], [], [], 0
     for m in req.messages:
         if m.role in ("user", "system"):
-            outcome = run_guardrails(m.content, "pre", model=ctx.model, department=department)
+            outcome = run_guardrails(m.content, "pre", model=ctx.model, department=department, extra_rules=extra_rules)
             checked = max(checked, outcome.checked)
             blocked += outcome.blocked
             redacted += outcome.redacted
@@ -279,8 +289,7 @@ async def prepare(caller: Caller, req: ChatRequest, config: Optional[GatewayConf
             checked_messages.append(m)
     if blocked:
         ctx.step("guardrails", "blocked", t, blocked=blocked, warned=warned)
-        if not settings.demo_mode:
-            await _mask_for_storage(ctx, req.messages)
+        await _mask_for_storage(ctx, req.messages)
         raise ctx.fail(422, "guardrail_blocked", "Blocked by guardrail: " + "; ".join(blocked),
                        status="blocked", extra={"guardrail_violations": blocked})
     ctx.warnings += warned

@@ -15,7 +15,7 @@ from sqlalchemy import func, or_
 from sqlmodel import col, select
 
 from auth import User, get_current_user
-from config import load_config
+from config import load_config, settings
 from database import ApiKey, Prompt, get_session
 from database import User as DBUser
 
@@ -32,6 +32,8 @@ def monthly_budget_usd() -> Optional[float]:
 
 
 def _scope(query, user: User):
+    if settings.demo_mode:
+        return query.where(Prompt.demo_session == user.visitor_id)
     return query if user.role == "admin" else query.where(Prompt.user_id == user.id)
 
 

@@ -7,9 +7,10 @@ test("demo login sends only the role and stores the returned session", async (t)
   const localStorage = {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
   };
   const location = { origin: "https://dashboard.example" };
-  Object.defineProperty(globalThis, "window", { value: { localStorage, location }, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: { localStorage, sessionStorage: localStorage, location }, configurable: true });
   t.after(() => { Reflect.deleteProperty(globalThis, "window"); });
   const requests: Request[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {

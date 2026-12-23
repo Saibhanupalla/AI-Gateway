@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def test_self_hosted_has_no_demo_login(client):
+    assert client.post("/demo/setup", json={}).status_code == 404
     assert client.get("/health").json()["demo_mode"] is False
     assert client.post("/demo/login", json={"role": "admin"}).status_code == 404
 
@@ -46,10 +47,29 @@ def _check_demo():
         assert [m["id"] for m in models] == ["demo/echo"]
         assert client.get("/keys", headers=headers).json()
         data = client.get("/analytics/overview", headers=headers).json()
-        assert data["pipeline"]["guardrails"]["blocked"] > 0
-        assert data["pipeline"]["pii"]["masked"] > 0
-        assert data["pipeline"]["cache"]["hits"] > 0
-    assert client.get("/analytics/requests", headers=admin).json()["total"] == 500
+        assert data["pipeline"]["guardrails"]["blocked"] == 0
+        assert client.get("/analytics/requests", headers=headers).json()["total"] == 0
+    configured = _login(client, "admin")
+    opts = {"limit": 10, "protected": True}
+    assert client.post("/demo/setup", json=opts).status_code == 401
+    assert client.post("/demo/setup", headers=user, json=opts).status_code == 403
+    assert client.post("/demo/setup", headers=configured, json=dict(opts, limit=11)).status_code == 422
+    assert client.post("/demo/setup", headers=configured, json=opts).json() == opts
+    phrase = {"prompt": "Project Lantern alex@example.org"}
+    for headers in (configured, other):
+        denied = client.post("/prompt", headers=headers, json=phrase)
+        assert denied.status_code == 422
+        row = client.get("/analytics/requests", headers=headers).json()["items"][0]
+        assert row["status"] == "blocked" and row["request_id"] == denied.headers["X-Gateway-Request-Id"]
+        path = "/analytics/requests/" + row["request_id"]
+        detail = client.get(path, headers=headers)
+        assert detail.status_code == 200 and "alex@example.org" not in detail.text
+        assert client.get(path, headers=admin).status_code == 404
+    assert client.post("/prompt", headers=admin, json=phrase).status_code == 200
+    assert client.post("/demo/setup", headers=configured, json=dict(opts, protected=False)).is_success
+    for _ in range(9):
+        assert client.post("/prompt", headers=configured, json=phrase).status_code == 200
+    assert client.post("/prompt", headers=configured, json=phrase).status_code == 429
     for method, path in [
         ("POST", "/token"), ("POST", "/setup"), ("POST", "/users"), ("PATCH", "/users/1"),
         ("POST", "/keys"), ("DELETE", "/keys/1"), ("POST", "/admin/provider-keys"),
@@ -79,11 +99,11 @@ def _check_demo():
     assert streamed.headers["X-Gateway-Cache"] == "miss" and "data: [DONE]" in streamed.text
     assert client.post("/prompt", headers=other, json={"prompt": " x" * 500}).status_code == 200
     assert client.post("/prompt", headers=other, json={"prompt": " x" * 501}).status_code == 413
-    blocked = {"prompt": "private-canary password"}
+    blocked = {"prompt": "private-canary unique-block password"}
     assert client.post("/prompt", headers=user, json=blocked).status_code == 422
     for headers in (admin, other):
         assert client.get("/analytics/requests/" + result["request_id"], headers=headers).status_code == 404
-        assert client.get("/analytics/requests?q=private-canary", headers=headers).json()["total"] == 0
+        assert client.get("/analytics/requests?q=unique-block", headers=headers).json()["total"] == 0
     assert "private-canary" not in client.get("/audit_logs", headers=admin).text
 
     for i in range(17):

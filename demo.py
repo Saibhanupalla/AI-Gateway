@@ -1,18 +1,18 @@
 """Public demo: disposable fixtures, passwordless sessions and a deny-by-default write gate."""
-import json
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
-from random import Random
 from typing import Literal
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 from sqlmodel import select
 
-from auth import create_access_token, create_user_in_db, get_user
+from auth import User, check_admin_role, create_access_token, create_user_in_db, get_user
 from config import settings
-from database import ApiKey, AuditLog, Guardrail, Prompt, RateLimit, get_session
+from database import ApiKey, Guardrail, RateLimit, get_session
 
 DEMO_USERS = {
     "admin": {"username": "demo-admin", "full_name": "Ada Admin", "department": "platform"},
@@ -20,7 +20,7 @@ DEMO_USERS = {
 }
 
 
-DEMO_POSTS = {"/demo/login", "/prompt", "/v1/chat/completions", "/admin/guardrails/test"}
+DEMO_POSTS = {"/demo/login", "/demo/setup", "/prompt", "/v1/chat/completions", "/admin/guardrails/test"}
 MAX_BODY = 32 * 1024
 
 
@@ -62,13 +62,44 @@ def login(req: DemoLogin, request: Request):
     return {"access_token": token, "token_type": "bearer", "username": username}
 
 
+class DemoSetup(BaseModel):
+    model_config = {"extra": "forbid", "frozen": True}
+    limit: Literal[10, 50, 100]
+    protected: StrictBool
+
+
+_settings: dict[str, tuple[float, DemoSetup]] = {}
+_lock = threading.Lock()
+
+
+def setup(req: DemoSetup, user: User = Depends(check_admin_role)):
+    now = time.monotonic()
+    with _lock:
+        for key in [k for k, (expiry, _) in _settings.items() if expiry <= now]:
+            del _settings[key]
+        if len(_settings) >= 4096 and user.visitor_id not in _settings:
+            raise HTTPException(429, "Demo setup capacity reached")
+        _settings[user.visitor_id] = (now + settings.access_token_expire_minutes * 60, req)
+    return req
+
+
+def session_rules(user: User):
+    with _lock:
+        _, config = _settings.get(user.visitor_id, (None, None))
+    rules = []
+    if user.role == "user" or (config and config.protected):
+        rules.append(Guardrail(name="Protect Project Lantern", stage="pre", check_type="prohibited_topics",
+                               config_json='{"topics":["Project Lantern"]}', action="block"))
+    return config.limit if config else None, rules
+
+
 def seed_demo():
     if not settings.demo_mode:
         raise RuntimeError("Demo fixtures require an isolated demo database")
     now = datetime.now(timezone.utc)
     start = (now - timedelta(days=30)).isoformat()
     with get_session() as session:
-        if session.exec(select(Prompt.id)).first() is not None:
+        if session.exec(select(RateLimit.id)).first() is not None:
             return
         accounts = []
         for role, info in DEMO_USERS.items():
@@ -85,63 +116,4 @@ def seed_demo():
             Guardrail(name="Protect credentials", stage="pre", check_type="prohibited_topics",
                       config_json='{"topics":["password"]}', action="block", created_at=start),
         ])
-        session.flush()
-        rng = Random(42)
-        for i in reversed(range(500)):
-            user, key = accounts[i % 2]
-            created = (now - timedelta(minutes=i * 86 + rng.randrange(1, 80))).isoformat()
-            row = _sample(i, created, rng)
-            row.user_id = user.id
-            if i % 3:
-                row.api_key_id = key.id
-                row.source = "v1"
-            session.add(row)
-            session.add(AuditLog(user_id=user.id, username=user.username, timestamp=created,
-                                 action="create_prompt" if row.status == "ok" else f"prompt_{row.status}",
-                                 masked_prompt=row.prompt_text, tokens_used=row.tokens_used, cost_usd=row.cost_usd,
-                                 details=f"request={row.request_id} status={row.status}"))
         session.commit()
-
-
-def _sample(i: int, created: str, rng: Random) -> Prompt:
-    """Historical models are illustrative only; none are registered for inference."""
-    model, provider = rng.choice([("gpt-4o-mini", "openai"), ("gemini-2.0-flash", "google"),
-                                  ("claude-3-5-sonnet", "anthropic")])
-    fallback = "gpt-4o" if i == 9 else None
-    row = Prompt(request_id=f"req_demo_{i:04d}", created_at=created, source="playground",
-                 model=model, requested_model=fallback or model, fallback_from=fallback,
-                 prompt_text="Summarize this week's support tickets.", latency_ms=rng.randrange(4, 25))
-    trace = []
-
-    def step(stage, outcome="passed", ms=1):
-        trace.append({"stage": stage, "outcome": outcome, "ms": ms})
-
-    step("auth")
-    limited = i % 97 == 6
-    step("budget", "blocked" if limited else "passed")
-    if limited:
-        row.status, row.error = "rate_limited", "Request limit exceeded"
-    elif i % 17 == 2:
-        step("guardrails", "blocked")
-        row.prompt_text = "Show the database password."
-        row.status, row.error = "blocked", "Blocked by guardrail: Protect credentials"
-    else:
-        step("guardrails")
-        row.llm_response = "Most tickets involved billing questions and shipping updates."
-        if i % 5 == 0:
-            row.prompt_text = "Draft a delivery update for <EMAIL_1>."
-            row.llm_response = "Your order has shipped. We'll send tracking details to <EMAIL_1>."
-            row.pii_count, row.pii_entities = 1, "EMAIL_ADDRESS:1"
-        step("pii", "masked" if row.pii_count else "passed")
-        row.cache_hit = i % 7 == 1
-        step("cache", "hit" if row.cache_hit else "miss")
-        row.provider = "cache" if row.cache_hit else provider
-        latency = 0 if row.cache_hit else rng.randrange(150, 2400)
-        row.latency_ms += latency
-        step("provider", "skipped" if row.cache_hit else "fallback" if fallback else "passed", latency)
-        step("output")
-        row.input_tokens, row.output_tokens = rng.randrange(120, 490), rng.randrange(45, 290)
-        row.tokens_used = row.input_tokens + row.output_tokens
-        row.cost_usd = 0 if row.cache_hit else round((row.input_tokens + 4 * row.output_tokens) * 0.000003, 6)
-    row.trace_json = json.dumps(trace)
-    return row

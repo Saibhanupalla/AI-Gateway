@@ -77,7 +77,16 @@ function UserDialog({ initial, onClose, onSaved }: { initial: Draft; onClose: ()
   );
 }
 
+import { Sandbox } from "@/components/sandbox";
+
 export default function UsersPage() {
+  const { demoMode } = useHealth();
+  const { isAdmin } = useSession();
+  if (demoMode && isAdmin) return <Sandbox page="users" />;
+  return <ManagementPage />;
+}
+
+function ManagementPage() {
   const { isAdmin, me } = useSession();
   const { demoMode } = useHealth();
   const toast = useToast();

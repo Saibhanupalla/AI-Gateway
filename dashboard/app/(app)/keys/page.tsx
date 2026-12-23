@@ -148,7 +148,16 @@ print(client.chat.completions.create(
   );
 }
 
+import { Sandbox } from "@/components/sandbox";
+
 export default function KeysPage() {
+  const { demoMode } = useHealth();
+  const { isAdmin } = useSession();
+  if (demoMode && isAdmin) return <Sandbox page="keys" />;
+  return <ManagementPage />;
+}
+
+function ManagementPage() {
   const { isAdmin, bumpUsage } = useSession();
   const { demoMode } = useHealth();
   const toast = useToast();

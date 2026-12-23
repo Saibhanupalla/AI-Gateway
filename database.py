@@ -33,6 +33,8 @@ class User(SQLModel, table=True):
 class Prompt(SQLModel, table=True):
     """One gateway request. Prompt and response text are always stored masked."""
     id: Optional[int] = Field(default=None, primary_key=True)
+    if settings.demo_mode:
+        demo_session: str = Field(index=True)
     request_id: Optional[str] = Field(default=None, index=True)
     user_id: Optional[int] = Field(default=None, foreign_key="user.id")
     api_key_id: Optional[int] = None

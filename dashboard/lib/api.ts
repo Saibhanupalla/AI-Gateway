@@ -13,7 +13,7 @@ export function apiBase(): Promise<string> {
 }
 
 export function getToken(): string | null {
-  return typeof window === "undefined" ? null : window.localStorage.getItem(TOKEN_KEY);
+  return typeof window === "undefined" ? null : window.sessionStorage?.getItem(TOKEN_KEY) ?? window.localStorage.getItem(TOKEN_KEY);
 }
 
 export function setToken(token: string) {
@@ -21,6 +21,7 @@ export function setToken(token: string) {
 }
 
 export function clearToken() {
+  window.sessionStorage?.removeItem(TOKEN_KEY);
   window.localStorage.removeItem(TOKEN_KEY);
 }
 
@@ -129,7 +130,12 @@ export async function demoLogin(role: "admin" | "user") {
     method: "POST", body: { role }, auth: false, signal: AbortSignal.timeout(15000),
   });
   if (!data?.access_token) throw new Error("Missing demo token");
-  setToken(data.access_token);
+  const tab = window.sessionStorage;
+  window.localStorage.removeItem(TOKEN_KEY);
+  for (const key of Object.keys(tab)) {
+    if (key.startsWith("tour.echo.") || key === "gw_demo_tour") tab.removeItem(key);
+  }
+  tab.setItem(TOKEN_KEY, data.access_token);
 }
 
 export async function createFirstAdmin(username: string, password: string) {

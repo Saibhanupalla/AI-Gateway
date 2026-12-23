@@ -8,7 +8,9 @@ import { Field } from "@/components/ui";
 import { api, ApiError, demoLogin, getToken, login } from "@/lib/api";
 import { safeNext } from "@/lib/redirect";
 
-function DemoLogin({ next }: { next: string }) {
+import { storageKey } from "@/components/tour-context";
+
+function DemoLogin() {
   const router = useRouter();
   const [pending, setPending] = useState<"admin" | "user" | null>(null);
   const [error, setError] = useState("");
@@ -18,7 +20,8 @@ function DemoLogin({ next }: { next: string }) {
     setPending(role);
     try {
       await demoLogin(role);
-      router.replace(next);
+      sessionStorage.removeItem(storageKey);
+      router.replace("/overview");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "The gateway may still be waking up. Try again in a moment.");
       setPending(null);
@@ -28,10 +31,10 @@ function DemoLogin({ next }: { next: string }) {
   return (
     <div className="stack">
       <h1>Explore the live demo</h1>
-      <p className="muted">Admins can inspect team activity and controls. Users see their own requests. Both can try the Playground.</p>
+      <p className="muted">Set up a fictional team as an admin, or test a protected prompt as a user. Take the guided tour or explore freely.</p>
       <div className="notice accent">
         <Info aria-hidden />
-        <span>Shared demo with fictional sample traffic. Use fictional data only: PII detection can miss details. If you use Gemini, Google may use submitted content to improve its products. Local echo stays on the gateway.</span>
+        <span>Each login starts with an empty sandbox. Use fictional data only: PII detection can miss details. If you use Gemini, Google may use submitted content to improve its products. Local echo stays on the gateway.</span>
       </div>
       {(["admin", "user"] as const).map((role) => (
         <button key={role} type="button" className={`btn btn-block ${role === "admin" ? "btn-primary" : ""}`}
@@ -95,7 +98,7 @@ function LoginForm() {
             <span>Your session expired. Sign in again to continue where you left off.</span>
           </div>
         )}
-        {demoMode ? <DemoLogin next={next} /> : <form className="stack" onSubmit={submit} noValidate>
+        {demoMode ? <DemoLogin /> : <form className="stack" onSubmit={submit} noValidate>
           <Field label="Username" htmlFor="username">
             <input id="username" className="input" autoComplete="username" required autoFocus value={username}
               onChange={(e) => setUsername(e.target.value)} aria-invalid={!!error} />

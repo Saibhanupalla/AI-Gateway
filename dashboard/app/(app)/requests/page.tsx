@@ -4,13 +4,39 @@ import { Download, SearchX, X } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { RequestsTable } from "@/components/requests-table";
+import Link from "next/link";
+import { useTour } from "@/components/tour-context";
+import { readHistory } from "../playground/tour";
 import { useSession } from "@/components/session";
 import { PageHead } from "@/components/shell";
 import { EmptyState, ErrorState, TableSkeleton, useToast } from "@/components/ui";
 import { downloadCsv } from "@/lib/api";
 import { num, STATUS_LABEL } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
-import type { RequestRow } from "@/lib/types";
+import type { RequestDetail, RequestRow } from "@/lib/types";
+
+function TourRequest() {
+  const { me } = useSession();
+  const { advance } = useTour();
+  const id = readHistory(me.id).block?.id;
+  const { data, error } = useApi<RequestDetail>(id ? `/analytics/requests/${encodeURIComponent(id)}` : null);
+  const fallback = useApi<{ items: RequestRow[] }>(!id || error
+    ? "/analytics/requests?status=blocked&page_size=1" : null);
+  const row = data ?? fallback.data?.items[0];
+  return (
+    <section className="panel panel-pad stack" data-tour-target="requests" style={{ overflowWrap: "anywhere" }}>
+      {row ? <>
+        <strong>{data ? "Your blocked request" : "Latest blocked request"} · {row.request_id}</strong>
+        <div>{row.error || row.prompt_preview}</div>
+        <div><Link className="btn btn-primary" href={`/requests/${encodeURIComponent(row.request_id)}`}
+          onClick={advance}>Open full trace</Link></div>
+      </> : fallback.error || fallback.data ? <>
+        <p>No blocked request is available.</p>
+        <button className="btn" onClick={fallback.reload}>Retry</button>
+      </> : "Looking up the blocked request…"}
+    </section>
+  );
+}
 
 const FILTERS = ["q", "model", "user", "key_id", "status", "cache", "pii", "date_from", "date_to"] as const;
 const PAGE_SIZE = 25;
@@ -27,6 +53,7 @@ function Explorer() {
   const pathname = usePathname();
   const params = useSearchParams();
   const { isAdmin } = useSession();
+  const { step } = useTour();
   const toast = useToast();
   const [q, setQ] = useState(params.get("q") ?? "");
 
@@ -88,6 +115,7 @@ function Explorer() {
           </button>
         }
       />
+      {step === "requests" && <TourRequest />}
       <section className="panel" aria-label="Request log">
         <form className="filters" role="search" onSubmit={(e) => e.preventDefault()}>
           <div className="field search">

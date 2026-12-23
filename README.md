@@ -9,8 +9,10 @@ caches, falls back between providers, and shows where every token and dollar wen
 Run the API with `DEMO_MODE=true PII_SPACY_MODEL=en_core_web_sm` after installing
 the small spaCy model. Use one worker. The dashboard detects demo mode from
 `/health`. Without a key, `demo/echo` demonstrates masking and streaming, not AI
-inference. Use fictional inputs. The 500 historical requests are simulated.
-Configuration and keys are read-only. Restarting resets the demo database,
+inference. Use fictional inputs. Each demo login starts with empty request history.
+The admin tour adds fictional members and inert key labels in the browser, then
+applies session-only limits and a Project Lantern rule. The user tour starts
+with that rule enabled. Guided prompts use echo only. Restarting resets the demo database,
 sessions and quotas (20 prompts/session, 300 total per UTC day, 500 input tokens).
 
 Optional: set `GOOGLE_API_KEY` **only on the backend** using an AI Studio

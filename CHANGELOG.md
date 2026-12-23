@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); entries are grouped by date, newest first.
 
+## 2026-12-23 — Interactive demo workspaces
+
+- Replace sample traffic and the modal with role-specific tours across dashboard pages.
+- Isolate request history, analytics, sandbox limits and the Project Lantern rule by login.
+  Team members and key labels are simulations; guided requests use local echo.
+
 ## 2026-12-22 — Live dashboard walkthrough
 
 - Follow a fictional local echo request through actual access checks, masking

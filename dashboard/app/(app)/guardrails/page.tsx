@@ -202,7 +202,16 @@ function GuardrailDialog({ initial, onClose, onSaved }: { initial: Draft; onClos
   );
 }
 
+import { Sandbox } from "@/components/sandbox";
+
 export default function GuardrailsPage() {
+  const { demoMode } = useHealth();
+  const { isAdmin } = useSession();
+  if (demoMode && isAdmin) return <Sandbox page="guardrails" />;
+  return <ManagementPage />;
+}
+
+function ManagementPage() {
   const { isAdmin } = useSession();
   const { demoMode } = useHealth();
   const toast = useToast();

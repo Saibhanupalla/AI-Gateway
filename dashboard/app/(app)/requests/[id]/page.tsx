@@ -6,12 +6,14 @@ import { useParams } from "next/navigation";
 import { Masked } from "@/components/masked";
 import { PageHead } from "@/components/shell";
 import { Timeline } from "@/components/trace";
+import { useTour } from "@/components/tour-context";
 import { CopyButton, ErrorState, Skeleton, Status } from "@/components/ui";
 import { dateTime, entities, ENTITY_LABEL, money, ms, num } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import type { RequestDetail } from "@/lib/types";
 
 export default function RequestDetailPage() {
+  const { step, advance } = useTour();
   const { id } = useParams<{ id: string }>();
   const { data: r, error, reload } = useApi<RequestDetail>(`/analytics/requests/${encodeURIComponent(id)}`);
 
@@ -84,9 +86,10 @@ export default function RequestDetailPage() {
       )}
 
       <div className="cols-2" style={{ alignItems: "start" }}>
-        <section className="panel panel-pad" aria-labelledby="trace-title">
+        <section className="panel panel-pad" aria-labelledby="trace-title" data-tour-target={step === "trace" ? step : undefined}>
           <h2 className="panel-title" id="trace-title" style={{ marginBottom: 14 }}>What the gateway did</h2>
           {r ? <Timeline trace={r.trace} /> : <Skeleton h={240} />}
+          {step === "trace" && r && <button className="btn btn-primary" style={{ marginTop: 14 }} onClick={advance}>Continue</button>}
         </section>
 
         <section className="panel panel-pad stack" aria-labelledby="msg-title">

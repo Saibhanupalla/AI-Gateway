@@ -107,7 +107,16 @@ function LimitDialog({ draft, onClose, onSaved }: { draft: Draft | null; onClose
   );
 }
 
+import { Sandbox } from "@/components/sandbox";
+
 export default function LimitsPage() {
+  const { demoMode } = useHealth();
+  const { isAdmin } = useSession();
+  if (demoMode && isAdmin) return <Sandbox page="limits" />;
+  return <ManagementPage />;
+}
+
+function ManagementPage() {
   const { isAdmin } = useSession();
   const { demoMode } = useHealth();
   const toast = useToast();

@@ -1,136 +1,156 @@
 "use client";
 
-import { ArrowRight, Pause, Play, RotateCcw } from "lucide-react";
-import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
-import { api, ApiError, type GatewayMeta } from "@/lib/api";
-import { ms } from "@/lib/format";
-import { ECHO } from "@/lib/playground";
-import { Masked } from "./masked";
+import { usePathname, useRouter } from "next/navigation";
+import { ReactNode, useEffect, useState } from "react";
+import { demoLogin } from "@/lib/api";
 import { useSession } from "./session";
-import { Timeline } from "./trace";
-import { Dialog } from "./ui";
+import { initial, State, storageKey, TourContext } from "./tour-context";
+import css from "./tour.module.css";
 
-const sample = "Send a refund receipt to jane@example.com.";
-const stages = ["Prompt", "Checks", "Masking", "Result"];
+const guide = {
+  welcome: ["/overview", "Welcome to your sandbox", ""],
+  overview: ["/overview", "Start with a clean slate", "Only your session’s traffic appears here. Come back after testing to see what changed."],
+  users: ["/users", "Bring your team on board", "Add Alex, Sarah and James together. These fictional members exist only in this tab."],
+  keys: ["/keys", "Give each member a key", "Generate three sandbox labels to see how ownership works. These labels cannot authenticate."],
+  limits: ["/limits", "Set a request cap", "Choose a limit to apply to your sandbox traffic."],
+  guardrails: ["/guardrails", "Keep a project private", "Enable the rule to stop prompts mentioning Project Lantern before they reach a model."],
+  send: ["/playground", "Send a safe prompt", "Run the fictional example through the gateway. Look for the masked details in the result."],
+  block: ["/playground", "Test the guardrail", "Send the Project Lantern example. The gateway should stop it before it leaves."],
+  cache: ["/playground", "Reuse the first reply", "Repeat the safe request to see how a cache hit avoids another model call."],
+  requests: ["/requests", "Investigate the block", "Open the highlighted blocked request to see exactly where it stopped."],
+  trace: ["", "Read the trace", "Find the guardrail decision. The pipeline stopped there, before the model could receive the prompt."],
+  finish: ["/overview", "Your traffic, measured", "These numbers come from your own requests. Try another prompt or review the full history."],
+} as const;
+type Step = keyof typeof guide;
+const admin: Step[] = ["welcome","overview","users","keys","limits","guardrails","send","block","cache","requests","trace","finish"];
+const member: Step[] = ["welcome","send","block","requests","trace","finish"];
 
-export function LiveTour() {
-  const { bumpUsage, isAdmin } = useSession();
-  const [open, setOpen] = useState(false);
-  const [step, setStep] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const [result, setResult] = useState<GatewayMeta | null>(null);
-  const [error, setError] = useState("");
-  const pending = useRef<AbortController | null>(null);
-  const last = step === stages.length - 1;
-
-  useEffect(() => () => pending.current?.abort(), []);
+function Spotlight({ step }: { step: Step }) {
+  const [rect, setRect] = useState<DOMRect>();
   useEffect(() => {
-    if (!open || !playing || last || !result) return;
-    const timer = window.setTimeout(() => setStep(step + 1), 6000);
-    return () => window.clearTimeout(timer);
-  }, [open, playing, last, step, result]);
+    let target: Element | null = null;
+    let frame: number;
+    function measure() {
+      const panel = document.querySelector("[data-tour-target]");
+      const el = panel && panel.clientHeight > window.innerHeight * .45
+        ? panel.querySelector("button.btn-primary, a.btn-primary") ?? panel : panel;
+      if (el && el !== target) {
+        target = el;
+        el.scrollIntoView({ block: "center", inline: "nearest" });
+      }
+      setRect(el?.getBoundingClientRect());
+    }
+    function schedule() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    }
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.getElementById("main")!, { childList: true, subtree: true, attributes: true });
+    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("resize", schedule);
+    window.addEventListener("animationend", schedule);
+    schedule();
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("animationend", schedule);
+    };
+  }, [step]);
+  if (!rect) return null;
+  return <div aria-hidden data-low={rect.top > window.innerHeight - rect.bottom} className={css.ring} style={{ top: rect.top - 5, left: rect.left - 5, width: rect.width + 10, height: rect.height + 10 }} />;
+}
 
-  async function start() {
-    setStep(0);
+export function LiveTour({ enabled, children }: { enabled: boolean; children: ReactNode }) {
+  const { isAdmin } = useSession();
+  const path = usePathname();
+  const router = useRouter();
+  const steps = isAdmin ? admin : member;
+  const [state, setState] = useState<State>(() => {
+    if (enabled && typeof window !== "undefined") {
+      try { return { ...initial, ...JSON.parse(sessionStorage.getItem(storageKey) || "{}") }; } catch {}
+    }
+    return initial;
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const step = steps[state.index] ?? "welcome";
+  const [route, title, text] = guide[step];
+  const active = enabled && !state.paused && (route ? path === route : path.startsWith("/requests/"));
+
+  useEffect(() => {
+    if (enabled) sessionStorage.setItem(storageKey, JSON.stringify(state));
+  }, [enabled, state]);
+  if (active && step === "trace" && state.detail !== path)
+    setState({ ...state, detail: path });
+
+  if (!enabled) return children;
+  function update(patch: Partial<State>) {
+    setState(prev => ({ ...prev, ...patch }));
+  }
+  function go(index: number, clicked = false) {
+    const next = steps[index];
+    if (!next) return;
+    update({ index, paused: false });
+    const dest = guide[next][0] || (!clicked && state.detail);
+    if (dest && dest !== path) router.push(dest);
+  }
+  function advance() {
+    if (active) go(state.index + 1, step === "requests");
+  }
+  async function restart() {
+    setBusy(true);
     setError("");
-    setPlaying(!window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    setOpen(true);
-    // Replays never send another prompt. Keep the run separate from Playground history.
-    if (result || pending.current) return;
-    const controller = new AbortController();
-    pending.current = controller;
     try {
-      const response = await api<{ gateway: GatewayMeta }>("/v1/chat/completions", {
-        method: "POST", signal: controller.signal,
-        body: { model: ECHO, messages: [{ role: "user", content: sample }] },
-      });
-      if (!response?.gateway?.request_id) throw new Error("Missing trace");
-      if (!controller.signal.aborted) setResult(response.gateway);
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof ApiError && err.status === 429
-          ? "The shared demo has reached a request limit. Try again later."
-          : "The gateway couldn’t return a trace. Try the sample again.");
-      }
-    } finally {
-      if (!controller.signal.aborted) {
-        pending.current = null;
-        bumpUsage();
-      }
+      await demoLogin(isAdmin ? "admin" : "user");
+      sessionStorage.removeItem(storageKey);
+      window.location.replace("/overview");
+    } catch {
+      setError("Couldn’t restart. Please retry.");
+      setBusy(false);
     }
   }
-
-  function close() {
-    pending.current?.abort();
-    pending.current = null;
-    setOpen(false);
-  }
-
-  function move(index: number) {
-    setPlaying(false);
-    setStep(index);
-  }
-
-  return (
-    <>
-      <button className="btn btn-primary btn-sm tour-launch" onClick={start}>
-        <Play aria-hidden />{result ? "Replay tour" : "Start live tour"}
-      </button>
-      <Dialog open={open} onClose={close} title="Follow a prompt through AI Gateway"
-        description="One fictional request · Local echo · No Gemini call">
-        <div className="tour-track">
-          {stages.map((label, index) => (
-            <button key={label} aria-current={step === index ? "step" : undefined}
-              disabled={!result} onClick={() => move(index)}
-              className={index <= step ? "reached" : ""}>{label}</button>
-          ))}
+  const welcome = step === "welcome";
+  const finish = step === "finish";
+  const pause = () => update({ paused: true });
+  const restartButton = <button className="btn btn-sm" disabled={busy} onClick={restart}>{busy ? "Starting…" : "Restart tour"}</button>;
+  return <TourContext.Provider value={{ step: active ? step : "", advance, state, update }}>
+    {children}
+    {active && !welcome && <Spotlight key={step} step={step} />}
+    {active && welcome && <div className={css.veil} onClick={pause} />}
+    <aside aria-label="Sandbox tour" className={`${css.card} ${!active ? css.small : welcome ? css.welcome : ""}`}>
+      {!active ? <div className={css.actions}>
+        <button className="btn btn-sm btn-primary" onClick={() => go(step === "trace" && !state.detail ? state.index - 1 : state.index)}>Resume tour</button>
+        {restartButton}
+      </div> : <>
+        <div className={css.label}>Sandbox · {isAdmin ? "Admin" : "User"} <span>{state.index + 1} / {steps.length}</span></div>
+        <div className={css.track}><i style={{ width: `${100 * (state.index + 1) / steps.length}%` }} /></div>
+        <div key={step} aria-live="polite" className={css.scene}>
+          <h2>{title}</h2>
+          <p>{welcome ? (isAdmin ? "Build a fictional team, set a limit and test a guardrail with real gateway requests." : "Send a safe prompt, test a preconfigured rule and follow the blocked request through the gateway.") + " Use fictional data only." : text}</p>
         </div>
-        <div aria-live="polite" aria-atomic="true">
-          <div className="tour-scene" key={step}>
-            {step === 0 && <>
-              <h3>What happens when you press Send?</h3>
-              <p>Your app sends a prompt to the gateway first. That gives your team a chance to check it before it reaches an AI model.</p>
-              <div className="tour-example">{sample}</div>
-              {error ? <div role="alert">{error} <button className="btn btn-sm" onClick={start}>Retry</button></div>
-                : <span className="muted">{result ? "Request complete. Follow its recorded steps below." : "Running the sample on the gateway…"}</span>}
+        <div className={css.actions}>
+          {welcome ? <>
+            <button className="btn btn-primary" onClick={advance}>Start tour →</button>
+            <button className="btn" onClick={pause}>Explore freely</button>
+          </> : <>
+            <button className="btn btn-sm" onClick={() => go(state.index - 1)}>Back</button>
+            {!finish && <>
+              <button className="btn btn-sm btn-ghost" onClick={pause}>Pause</button>
+              <button className="btn btn-sm btn-ghost" onClick={() => update({ paused: true, index: 0 })}>Skip tour</button>
             </>}
-            {result && step === 1 && <>
-              <h3>Is this request allowed?</h3>
-              <p>The gateway checks who’s asking, how much they can use, and whether the message breaks a rule. A blocked request stops here.</p>
-              <Timeline trace={result.trace.filter(s => ["auth", "budget", "guardrails"].includes(s.stage))} />
+            {(step === "overview" || step === "trace") && <button className="btn btn-primary btn-sm" onClick={advance}>Next →</button>}
+            {finish && <>
+              {restartButton}
+              <a className="btn btn-sm" href="https://github.com/Saibhanupalla/AI-Gateway/tree/v2" target="_blank" rel="noreferrer">GitHub</a>
+              {["Playground","Requests"].map(label => <button key={label} className="btn btn-sm btn-primary" onClick={() => { pause(); router.push("/" + label.toLowerCase()); }}>{label}</button>)}
+              <button className="btn btn-sm" onClick={pause}>Done</button>
             </>}
-            {result && step === 2 && <>
-              <h3>What can the model see?</h3>
-              <p>Compare the original with the masked prompt in the Playground’s Inspector. The gateway replaces personal details it detects, but it can miss some.</p>
-              <div className="tour-example">
-                <small>Original</small>{sample}
-                <small>Masked prompt</small><div><Masked text={result.masked_prompt} /></div>
-              </div>
-            </>}
-            {result && last && <>
-              <h3>{result.cache_hit ? "A saved reply was ready" : "Local echo handled the prompt"}</h3>
-              <p>{result.cache_hit ? "An identical request was already cached, so no model ran." : "Echo reports what it received without sending anything to Google. In Playground, choose Gemini when available for an AI answer."}</p>
-              <div className="tour-example mono">{result.cache_hit ? "Cache hit" : ECHO} · {ms(result.latency_ms)} · $0</div>
-              <p>Open the trace to inspect each check, or try a fictional prompt of your own.</p>
-              <div className="row">
-                <Link className="btn btn-sm btn-primary" href={`/requests/${result.request_id}`} onClick={close}>View full trace</Link>
-                <Link className="btn btn-sm" href="/playground" onClick={close}>Playground</Link>
-                {isAdmin && <Link className="btn btn-sm" href="/guardrails" onClick={close}>Guardrails</Link>}
-              </div>
-            </>}
-          </div>
-        </div>
-        <div className="row tour-controls">
-          <button className="btn btn-sm" disabled={!step} onClick={() => move(step - 1)}>Back</button>
-          {last ? <button className="btn btn-sm" onClick={start}><RotateCcw aria-hidden />Replay</button> : <>
-            <button className="btn btn-sm btn-ghost" disabled={!result} onClick={() => setPlaying(!playing)}>
-              {playing ? <><Pause aria-hidden />Pause</> : <><Play aria-hidden />Play</>}
-            </button>
-            <button className="btn btn-primary btn-sm" disabled={!result} onClick={() => move(step + 1)}>Next <ArrowRight aria-hidden /></button>
           </>}
         </div>
-      </Dialog>
-    </>
-  );
+      </>}
+      {error && <p role="alert">{error}</p>}
+    </aside>
+  </TourContext.Provider>;
 }

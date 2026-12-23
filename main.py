@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlmodel import select
 
+from analytics import _scope
 from analytics import router as analytics_router
 from audit import log_audit
 from auth import (
@@ -84,6 +85,8 @@ app = FastAPI(
 
 if settings.demo_mode:
     from demo import DemoGate, login
+    from demo import setup as demo_setup
+    app.post("/demo/setup")(demo_setup)
     app.add_middleware(DemoGate)
     app.post("/demo/login")(login)
 
@@ -370,7 +373,8 @@ def read_my_usage(current_user: User = Depends(get_current_user)):
     `percent` is the fullest limit that applies, measured the same way the
     rate limiter enforces it; it is null when no limit applies.
     """
-    limits = get_limit_status(current_user.visitor_id or current_user.username, current_user.department)
+    identity = current_user.quota_id or current_user.visitor_id or current_user.username
+    limits = get_limit_status(identity, current_user.department)
     for lim in limits:
         shares = []
         if lim["max_tokens"]:
@@ -383,7 +387,7 @@ def read_my_usage(current_user: User = Depends(get_current_user)):
 
     session = get_session()
     try:
-        prompts = session.exec(select(Prompt).where(Prompt.user_id == current_user.id)).all()
+        prompts = session.exec(_scope(select(Prompt).where(Prompt.user_id == current_user.id), current_user)).all()
     finally:
         session.close()
 
@@ -875,7 +879,7 @@ def get_audit_logs(limit: int = 200, offset: int = 0, current_user: User = Depen
 def analytics_summary(current_user: User = Depends(check_admin_role)):
     session = get_session()
     try:
-        prompts = session.exec(select(Prompt)).all()
+        prompts = session.exec(_scope(select(Prompt), current_user)).all()
         users = session.exec(select(DBUser)).all()
     finally:
         session.close()
@@ -905,7 +909,7 @@ def analytics_users(current_user: User = Depends(check_admin_role)):
     session = get_session()
     try:
         users = session.exec(select(DBUser)).all()
-        prompts = session.exec(select(Prompt)).all()
+        prompts = session.exec(_scope(select(Prompt), current_user)).all()
         stats = {u.id: {**_user_dict(session, u), "total_requests": 0, "total_tokens": 0,
                         "total_cost_usd": 0.0} for u in users}
     finally:

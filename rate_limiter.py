@@ -11,6 +11,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy import delete
 from sqlmodel import col, select
 
 from database import RateLimit, RateLimitUsage, get_session
@@ -81,7 +82,7 @@ def _describe(rule: RateLimit) -> str:
 
 
 def reserve(username: str, department: Optional[str] = None,
-            api_key_id: Optional[int] = None) -> list[int]:
+            api_key_id: Optional[int] = None, *, demo_session=None, session_limit=None) -> list[int]:
     """Check all applicable limits and count this request against them, atomically.
 
     Returns the usage row ids to pass to `finalize()`. Raises RateLimitExceeded.
@@ -90,7 +91,15 @@ def reserve(username: str, department: Optional[str] = None,
         session = get_session()
         try:
             rules = [r for r in _active_rules(session) if _applies(r, username, department, api_key_id)]
+            if demo_session:
+                session.execute(delete(RateLimitUsage).where(
+                    RateLimitUsage.timestamp < _get_window_start("day").isoformat()))
             for rule in rules:
+                if session_limit and rule.scope == "global":
+                    _, count = _window_usage(session, rule, demo_session)
+                    if count >= session_limit:
+                        raise RateLimitExceeded(f"Session request limit exceeded ({count}/{session_limit})",
+                                                retry_after_seconds=_seconds_until_window_end(rule.window))
                 subject = username if rule.scope == "visitor" else None
                 total_tokens, total_requests = _window_usage(session, rule, subject)
                 if rule.max_tokens and total_tokens >= rule.max_tokens:
@@ -105,7 +114,8 @@ def reserve(username: str, department: Optional[str] = None,
                     )
             now = datetime.now(timezone.utc).isoformat()
             rows = [
-                RateLimitUsage(rate_limit_id=r.id, username=username, api_key_id=api_key_id,
+                RateLimitUsage(rate_limit_id=r.id, api_key_id=api_key_id,
+                               username=demo_session if demo_session and r.scope == "global" else username,
                                tokens_used=0, timestamp=now)
                 for r in rules
             ]
